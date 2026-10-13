@@ -30,6 +30,17 @@ plot success probabilities at epsilon = 1e-5 through 1e-10 using only the
 VQE energy archive.
 These figures are also included in normal visualization. No training or QFIM
 is recomputed; the gap is to the first excitation above the ground subspace.
+Early-stopped histories retain terminal values, with this policy shown on
+their axes. Actual update counts and early-stop counts are saved in
+``figures/energy/vqe_stopping_steps.pdf`` and ``vqe_stopping_statistics.npz``.
+Use ``--convergence-only`` to plot first-passage step statistics from saved
+VQE histories alone. Thresholds default to 1e-2, 1e-4, and 1e-6; repeat
+``--convergence-tolerance`` to select other absolute energy-error thresholds.
+Use ``--loss-heatmap-only`` to plot saved VQE histories in the step-layer plane.
+Each cell is the arithmetic mean over all trials: energy uses linear colors,
+and absolute energy error uses logarithmic colors after averaging. The step
+axis is linear from step 0 through the last saved step; layers use their
+numeric values. These heatmaps are saved as PNG and included in normal rendering.
 Use ``--qfim-logdet-only`` to plot mean log det(I + kappa F) from saved
 random-point QFIM spectra only. All eigenvalues are used without a rank cutoff,
 and ``--qfim-logdet-kappa`` sets the positive scale (default: 1).
@@ -37,6 +48,16 @@ Random-point QFIM rank figures count all eigenvalues at or above the selected
 threshold (default: QFIM_EFFECTIVE_RANK_THRESHOLD) and show mean +/- SEM,
 minimum, and maximum. Use ``--qfim-rank-only`` to render them independently
 of VQE, HS, Hessian, and optimization-path results from the saved raw spectra.
+Use ``--qfim-spectrum-only`` for DPQC-style log10 eigenvalue histograms,
+natural-log variance, and minimum positive eigenvalues from those same spectra.
+The mean histogram averages unit-area trial densities on common bins, using
+all saved trials (default: 100), without dividing by the peak or adding SD
+shading. An empty active trial makes its layer density undefined. The pooled
+distribution is separate, with both legends inside the upper left.
+``--qfim-spectrum-layers 2,7`` selects histogram depths and
+``--qfim-spectrum-bins`` sets the bin count (default: 50). These figures and
+statistics are saved under ``figures/qfim/spectrum`` and included in normal
+visualization. The strict cutoff is ``lambda > QFIM_EFFECTIVE_RANK_THRESHOLD``.
 
     python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1
     python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1 --hessian-only
@@ -54,14 +75,13 @@ from typing import Optional, Sequence
 
 _MODULE_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _MODULE_DIR.parent
-_COMMON_DIR = _SRC_DIR / "common"
-for _path in (_MODULE_DIR, _COMMON_DIR):
+for _path in (_MODULE_DIR, _SRC_DIR):
     _path_str = str(_path)
     if _path_str not in sys.path:
         sys.path.insert(0, _path_str)
 
 
-import config_overparam as cfg
+from common import config_overparam as cfg
 from unitary_pqc_model import ANSATZ_NAME, NUM_PARAMS_PER_LAYER, OUTPUT_VARIANT
 
 
@@ -80,6 +100,23 @@ def _positive_float(value: str) -> float:
     parsed = _finite_float(value)
     if parsed <= 0.0:
         raise argparse.ArgumentTypeError("value must be positive")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("value must be a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("value must be a positive integer")
+    return parsed
+
+
+def _comma_separated_ints(value: str) -> tuple[int, ...]:
+    parsed = tuple(_positive_int(item.strip()) for item in value.split(","))
+    if len(set(parsed)) != len(parsed):
+        raise argparse.ArgumentTypeError("layers must not be duplicated")
     return parsed
 
 
@@ -109,10 +146,18 @@ def _parse_cli_args(argv=None):
         help=(
             "Positive absolute-energy tolerance used for first-passage "
             "convergence figures. Repeat the option for multiple values "
-            "(default: 1.0)."
+            "(default: 1e-2, 1e-4, 1e-6)."
         ),
     )
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--loss-heatmap-only", action="store_true",
+        help="Render step-layer heatmaps of mean saved VQE energy and error only.",
+    )
+    mode.add_argument(
+        "--convergence-only", action="store_true",
+        help="Render first-passage figures from saved VQE histories only.",
+    )
     mode.add_argument(
         "--hessian-only", action="store_true",
         help="Render only saved random-point Hessian statistics; no recomputation.",
@@ -131,6 +176,26 @@ def _parse_cli_args(argv=None):
     mode.add_argument(
         "--qfim-rank-only", action="store_true",
         help="Render QFIM rank mean/SEM/min/max from saved random QFIM spectra only.",
+    )
+    mode.add_argument(
+        "--qfim-spectrum-only", action="store_true",
+        help="Render trial-averaged log10 densities, pooled histograms, log variance, and minimum saved QFIM eigenvalues only.",
+    )
+    parser.add_argument(
+        "--qfim-spectrum-layers", type=_comma_separated_ints, default=None,
+        help="Comma-separated histogram depths (default: all saved QFIM layers).",
+    )
+    parser.add_argument(
+        "--qfim-spectrum-bins", type=_positive_int, default=50,
+        help="Number of common log10 histogram bins (default: 50).",
+    )
+    parser.add_argument(
+        "--qfim-spectrum-results-dir", type=Path, default=None,
+        help="Directory containing canonical random QFIM archives for --qfim-spectrum-only.",
+    )
+    parser.add_argument(
+        "--qfim-spectrum-figures-dir", type=Path, default=None,
+        help="Optional PDF/statistics output directory for --qfim-spectrum-only.",
     )
     parser.add_argument(
         "--qfim-rank-threshold", type=_positive_float,
@@ -192,6 +257,11 @@ def _parse_cli_args(argv=None):
         or args.qfim_rank_figures_dir is not None
     ):
         parser.error("QFIM rank directory overrides require --qfim-rank-only.")
+    if not args.qfim_spectrum_only and (
+        args.qfim_spectrum_results_dir is not None
+        or args.qfim_spectrum_figures_dir is not None
+    ):
+        parser.error("QFIM spectrum directory overrides require --qfim-spectrum-only.")
     return args
 
 
@@ -199,10 +269,10 @@ def _render_unitary_hessian_result(
     result, *, h_param, figures_dir, hamiltonian_matrix=None,
 ):
     """Render a validated unitary archive with the reset-DPQC definitions."""
-    from hessian_plot import (
+    from common.analysis.hessian.hessian_plot import (
         _threshold_tex, plot_hessian_summary, save_hessian_statistic_figures,
     )
-    from hessian_curvature import save_hessian_curvature_figures
+    from common.analysis.hessian.hessian_curvature import save_hessian_curvature_figures
 
     figures_dir = Path(figures_dir)
     threshold_tex = _threshold_tex(result["threshold"])
@@ -253,7 +323,7 @@ def run_unitary_hessian_visualization(
     *, h_param=None, results_dir=None, figures_dir=None,
 ):
     """Render saved Hessians independently of other result archives."""
-    from unitary_pqc_hessian_results import load_unitary_hessian_result
+    from common.analysis.hessian.unitary_pqc_hessian_results import load_unitary_hessian_result
 
     selected_h = _finite_float(str(cfg.H_PARAM if h_param is None else h_param))
     save_dir = (
@@ -283,10 +353,10 @@ def run_unitary_gap_normalized_visualization(
 ):
     """Plot archived energies without importing a quantum runtime."""
     import numpy as np
-    from gap_normalized_energy import (
+    from common.analysis.energy.gap_normalized_energy import (
         save_gap_normalized_energy_outputs, spectral_gap_from_hamiltonian,
     )
-    from hessian_curvature import hamiltonian_matrix_numpy
+    from common.analysis.hessian.hessian_curvature import hamiltonian_matrix_numpy
     from unitary_pqc_energy_results import load_unitary_final_energies
 
     selected_h = _finite_float(str(cfg.H_PARAM if h_param is None else h_param))
@@ -328,7 +398,7 @@ def run_unitary_gap_normalized_visualization(
 def _load_unitary_random_qfim_spectra(*, h_param, results_dir):
     """Validate both canonical spectra without quantum dependencies."""
     import numpy as np
-    from qfim_logdet import load_random_qfim_spectra
+    from common.analysis.qfim.qfim_logdet import load_random_qfim_spectra
 
     loaded = {}
     for keep_key, keep_wires, representation in (
@@ -359,6 +429,63 @@ def _load_unitary_random_qfim_spectra(*, h_param, results_dir):
     return loaded
 
 
+def run_unitary_qfim_spectrum_visualization(
+    *, h_param=None, results_dir=None, figures_dir=None, histogram_layers=None,
+    bins=50,
+):
+    """Render trial-averaged probability densities and saved QFIM diagnostics.
+
+    Each nonempty trial has unit-area log10 density. Average all saved trials
+    equally (R=100 by default); the mean-density plot uses no peak division.
+    """
+    from common.analysis.qfim.qfim_spectrum import (
+        compute_qfim_spectrum_statistics, save_qfim_spectrum_outputs,
+    )
+
+    selected_h = _finite_float(str(cfg.H_PARAM if h_param is None else h_param))
+    save_dir = (
+        _SRC_DIR.parent / "figs" / ANSATZ_NAME / OUTPUT_VARIANT / f"h_{selected_h}"
+    )
+    results_dir = (
+        save_dir / "numerical_results" / "qfim" if results_dir is None
+        else Path(results_dir).expanduser().resolve()
+    )
+    figures_dir = (
+        save_dir / "figures" / "qfim" / "spectrum" if figures_dir is None
+        else Path(figures_dir).expanduser().resolve()
+    )
+    archives = _load_unitary_random_qfim_spectra(
+        h_param=selected_h, results_dir=results_dir,
+    )
+    # Validate both kept states and selected depths before creating any outputs.
+    statistics_by_keep = {
+        keep_key: compute_qfim_spectrum_statistics(
+            archive["eigenvalues_by_layer"],
+            threshold=float(cfg.QFIM_EFFECTIVE_RANK_THRESHOLD),
+            histogram_layers=histogram_layers, bins=bins,
+        )
+        for keep_key, archive in archives.items()
+    }
+    outputs = {}
+    for keep_key, archive in archives.items():
+        statistics = statistics_by_keep[keep_key]
+        metadata = dict(archive["metadata"])
+        metadata["output_family"] = ANSATZ_NAME
+        outputs[keep_key] = {
+            "statistics": statistics,
+            **save_qfim_spectrum_outputs(
+                statistics, figures_dir, keep_key=keep_key,
+                title=f"Unitary PQC: {keep_key}, h={selected_h:g}",
+                source_path=archive["source_path"], metadata=metadata,
+            ),
+        }
+    print(f"Saved random-point QFIM spectrum figures to: {figures_dir}")
+    return {
+        "h_param": selected_h, "save_dir": save_dir,
+        "qfim_spectrum_fig_dir": figures_dir, "outputs": outputs,
+    }
+
+
 def run_unitary_qfim_logdet_visualization(
     *, h_param=None, results_dir=None, figures_dir=None, kappa=1.0,
 ):
@@ -369,7 +496,7 @@ def run_unitary_qfim_logdet_visualization(
     analysis configuration. No optimization-path samples or rank cutoff enter
     this expectation over the archived parameter samples.
     """
-    from qfim_logdet import compute_qfim_logdet, save_qfim_logdet_outputs
+    from common.analysis.qfim.qfim_logdet import compute_qfim_logdet, save_qfim_logdet_outputs
 
     selected_h = _finite_float(str(cfg.H_PARAM if h_param is None else h_param))
     kappa = _positive_float(str(kappa))
@@ -423,7 +550,7 @@ def run_unitary_qfim_rank_visualization(
     *, h_param=None, results_dir=None, figures_dir=None, rank_threshold=None,
 ):
     """Plot DPQC-style inclusive threshold rank from saved spectra."""
-    from qfim_rank import compute_qfim_rank, save_qfim_rank_outputs
+    from common.analysis.qfim.qfim_rank import compute_qfim_rank, save_qfim_rank_outputs
 
     selected_h = _finite_float(str(cfg.H_PARAM if h_param is None else h_param))
     threshold = _positive_float(str(
@@ -483,12 +610,45 @@ if not math.isfinite(_SELECTED_H_PARAM):
     raise ValueError("h_param must be a finite number.")
 
 # Exit before importing the compute module or any quantum/optimizer runtime.
+if __name__ == "__main__" and _CLI_ARGS.loss_heatmap_only:
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    from common.analysis.energy.vqe_loss_heatmap import run_saved_loss_heatmap_visualization
+    run_saved_loss_heatmap_visualization(
+        family="unitary_pqc", h_param=_CLI_ARGS.h_param,
+        root=_SRC_DIR.parent,
+    )
+    raise SystemExit(0)
+
+
+if __name__ == "__main__" and _CLI_ARGS.convergence_only:
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    from common.analysis.energy.convergence_results import run_saved_convergence_visualization
+    run_saved_convergence_visualization(
+        family="unitary_pqc", h_param=_CLI_ARGS.h_param,
+        tolerances=_CLI_ARGS.convergence_tolerances,
+        root=_SRC_DIR.parent,
+    )
+    raise SystemExit(0)
+
+
 if __name__ == "__main__" and _CLI_ARGS.qfim_rank_only:
     os.environ.setdefault("MPLBACKEND", "Agg")
     run_unitary_qfim_rank_visualization(
         h_param=_CLI_ARGS.h_param, results_dir=_CLI_ARGS.qfim_rank_results_dir,
         figures_dir=_CLI_ARGS.qfim_rank_figures_dir,
         rank_threshold=_CLI_ARGS.qfim_rank_threshold,
+    )
+    raise SystemExit(0)
+
+
+if __name__ == "__main__" and _CLI_ARGS.qfim_spectrum_only:
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    run_unitary_qfim_spectrum_visualization(
+        h_param=_CLI_ARGS.h_param,
+        results_dir=_CLI_ARGS.qfim_spectrum_results_dir,
+        figures_dir=_CLI_ARGS.qfim_spectrum_figures_dir,
+        histogram_layers=_CLI_ARGS.qfim_spectrum_layers,
+        bins=_CLI_ARGS.qfim_spectrum_bins,
     )
     raise SystemExit(0)
 
@@ -524,7 +684,7 @@ if __name__ == "__main__" and _CLI_ARGS.hessian_only:
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-from convergence_time import generate_convergence_time_outputs
+from common.analysis.energy.convergence_time import generate_convergence_time_outputs
 
 if __package__:
     from . import unitary_pqc_overparam_common as upqc
@@ -2285,6 +2445,14 @@ def _load_unitary_vqe_results(result: Optional[dict] = None) -> dict:
     upqc.energy_mean_history = {}
     upqc.energy_std_history = {}
     upqc.success_rates_history = {}
+    from common.analysis.energy.vqe_stopping_results import load_stopping_metadata
+    upqc.stopping_metadata = load_stopping_metadata(
+        result, upqc.layer_list, num_runs=upqc.num_runs,
+        optimizer_steps=upqc.steps,
+    )
+    final_fields = [f"L{L}_final_energies" in result for L in upqc.layer_list]
+    if any(final_fields) and not all(final_fields):
+        raise ValueError("VQE final-energy arrays must be present for all layers or none.")
 
     for L in upqc.layer_list:
         upqc.theta_history[L] = np.asarray(
@@ -2303,6 +2471,18 @@ def _load_unitary_vqe_results(result: Optional[dict] = None) -> dict:
             result[f"L{L}_energy_traces"],
             dtype=NP_REAL_DTYPE,
         )
+        if f"L{L}_final_energies" in result:
+            final_energies = np.asarray(result[f"L{L}_final_energies"], dtype=NP_REAL_DTYPE)
+            if final_energies.shape != (upqc.num_runs,) or not np.all(np.isfinite(final_energies)):
+                raise ValueError(f"L{L}_final_energies must contain one finite value per run.")
+            if upqc.energy_traces_by_layer[L].shape[1] == upqc.steps:
+                # The archive keeps the legacy pre-update trace. Its separately
+                # evaluated endpoint supplies the actual final state to plots.
+                upqc.energy_traces_by_layer[L] = np.column_stack(
+                    (upqc.energy_traces_by_layer[L], final_energies)
+                )
+            elif not np.array_equal(upqc.energy_traces_by_layer[L][:, -1], final_energies):
+                raise ValueError(f"L{L} final energy disagrees with its saved endpoint.")
         upqc.grad_norm_traces_by_layer[L] = np.asarray(
             result[f"L{L}_grad_norm_traces"],
             dtype=NP_REAL_DTYPE,
@@ -2326,7 +2506,7 @@ def _load_random_hessian_results(
     expected_num_samples: int,
 ) -> None:
     """Validate the archive and reuse its signed eigendecomposition."""
-    from unitary_pqc_hessian_results import load_unitary_hessian_result
+    from common.analysis.hessian.unitary_pqc_hessian_results import load_unitary_hessian_result
 
     result = load_unitary_hessian_result(
         upqc.hessian_results_dir,
@@ -2737,6 +2917,8 @@ def run_unitary_pqc_visualization(
     convergence_tolerances: Optional[Sequence[float]] = None,
     qfim_logdet_kappa: float = 1.0,
     qfim_rank_threshold: Optional[float] = None,
+    qfim_spectrum_layers: Optional[Sequence[int]] = None,
+    qfim_spectrum_bins: int = 50,
 ) -> dict:
     selected_h_param = _finite_float(
         str(_SELECTED_H_PARAM if h_param is None else h_param)
@@ -2760,6 +2942,16 @@ def run_unitary_pqc_visualization(
 
     upqc.configure_unitary_pqc_overparam(h_value=selected_h_param)
     _load_unitary_vqe_results(vqe_result)
+    from common.analysis.energy.vqe_loss_heatmap import run_saved_loss_heatmap_visualization
+    loss_heatmap = run_saved_loss_heatmap_visualization(
+        family="unitary_pqc", h_param=selected_h_param,
+        root=_SRC_DIR.parent,
+    )
+    from common.analysis.energy.vqe_stopping_results import write_stopping_outputs
+    stopping_outputs = write_stopping_outputs(
+        upqc.stopping_metadata, upqc.energy_fig_dir,
+        source_archive=vqe_result_path,
+    )
     gap_normalized_energy = run_unitary_gap_normalized_visualization(
         h_param=selected_h_param, results_dir=upqc.energy_results_dir,
         figures_dir=upqc.energy_fig_dir,
@@ -2771,6 +2963,7 @@ def run_unitary_pqc_visualization(
         tolerances=convergence_tolerances,
         num_runs=upqc.num_runs,
         optimizer_steps=upqc.steps,
+        stop_steps_by_layer=upqc.stopping_metadata["stop_steps_by_layer"],
         figure_dir=upqc.energy_fig_dir,
         statistics_outpath=os.path.join(
             upqc.energy_results_dir,
@@ -2793,14 +2986,21 @@ def run_unitary_pqc_visualization(
         h_param=selected_h_param, results_dir=upqc.qfim_results_dir,
         kappa=qfim_logdet_kappa,
     )
+    qfim_spectrum = run_unitary_qfim_spectrum_visualization(
+        h_param=selected_h_param, results_dir=upqc.qfim_results_dir,
+        histogram_layers=qfim_spectrum_layers, bins=qfim_spectrum_bins,
+    )
 
     _load_optimization_path_results()
     _plot_optimization_path_results()
 
     result = upqc.collect_unitary_pqc_result()
+    result["loss_heatmap"] = loss_heatmap
     result["gap_normalized_energy"] = gap_normalized_energy
+    result["stopping_outputs"] = stopping_outputs
     result["qfim_logdet"] = qfim_logdet
     result["qfim_rank"] = upqc.qfim_rank_result
+    result["qfim_spectrum"] = qfim_spectrum
     return result
 
 
@@ -2810,6 +3010,8 @@ if __name__ == "__main__":
         convergence_tolerances=_CLI_ARGS.convergence_tolerances,
         qfim_logdet_kappa=_CLI_ARGS.qfim_logdet_kappa,
         qfim_rank_threshold=_CLI_ARGS.qfim_rank_threshold,
+        qfim_spectrum_layers=_CLI_ARGS.qfim_spectrum_layers,
+        qfim_spectrum_bins=_CLI_ARGS.qfim_spectrum_bins,
     )
     print(
         "Visualized Hamiltonian parameter h: "

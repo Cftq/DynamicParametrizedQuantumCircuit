@@ -336,6 +336,7 @@ def plot_energy_error_history_logstat(
     outpath,
     cmap=None,
     title=None,
+    xlabel="Iterations",
 ):
     """Plot the same moment-matched lognormal error bands as Unitary-PQC.
 
@@ -371,7 +372,7 @@ def plot_energy_error_history_logstat(
             iterations, np.exp(mu_log - sigma_log), np.exp(mu_log + sigma_log),
             color=color, alpha=0.15,
         )
-    ax.set_xlabel("Iterations")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel(r"Absolute Error  $|E - E_{\mathrm{GT}}|$")
     if title is not None:
         ax.set_title(title)
@@ -612,3 +613,35 @@ def save_eigenvalue_histograms_by_trial(
         )
         saved_paths.append(outpath)
     return saved_paths
+
+
+# This display cutoff affects scatter plots only, not ranks or spectral statistics.
+DISPLAY_MIN = 1e-15
+
+
+def mask_qfim_eigenvalues_for_display(eigenvalues) -> np.ndarray:
+    """Return a new same-shape array, replacing excluded values with NaN.
+
+    The cutoff is inclusive. Finite values below it, nonfinite values, and
+    nonpositive values are omitted instead of being raised to a plot floor.
+    Original array coordinates and the input array itself are preserved.
+    """
+    values = np.asarray(eigenvalues)
+    if np.iscomplexobj(values) or not np.issubdtype(values.dtype, np.number):
+        raise ValueError("QFIM eigenvalues must be real numeric values.")
+    values = values.astype(np.float64, copy=False)
+    return np.where(np.isfinite(values) & (values >= DISPLAY_MIN), values, np.nan)
+
+
+def set_qfim_eigenvalue_display_limits(ax, eigenvalues) -> None:
+    """Use retained finite data for log-axis limits, annotating empty plots."""
+    masked = mask_qfim_eigenvalues_for_display(eigenvalues)
+    retained = masked[np.isfinite(masked)]
+    if retained.size:
+        lower, upper = float(retained.min()) / 1.5, float(retained.max())
+        upper = upper * 1.5 if upper <= np.finfo(np.float64).max / 1.5 else upper
+        ax.set_ylim(lower, upper)
+    else:
+        ax.set_ylim(DISPLAY_MIN / 1.5, DISPLAY_MIN * 1.5)
+        ax.text(0.5, 0.5, r"No eigenvalues $\geq 10^{-15}$",
+                transform=ax.transAxes, ha="center", va="center")

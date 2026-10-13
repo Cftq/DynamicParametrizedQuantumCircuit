@@ -24,8 +24,7 @@ from typing import Iterable
 
 _MODULE_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _MODULE_DIR.parent
-_COMMON_DIR = _SRC_DIR / "common"
-for _path in (_MODULE_DIR, _COMMON_DIR):
+for _path in (_MODULE_DIR, _SRC_DIR):
     _path_string = str(_path)
     if _path_string not in sys.path:
         sys.path.insert(0, _path_string)
@@ -94,7 +93,7 @@ def _finite_float(value: str) -> float:
 
 
 def _default_config_values() -> tuple[float, int]:
-    import config_overparam as cfg
+    from common import config_overparam as cfg
 
     return float(cfg.H_PARAM), int(getattr(cfg, "VQE_BATCH_SIZE", 5))
 
@@ -171,28 +170,38 @@ def unitary_block_matrix(block, jnp):
     if block.shape != (PARAMS_PER_BLOCK,):
         raise ValueError(f"A unitary block requires {PARAMS_PER_BLOCK} angles.")
 
-    def ry(theta):
-        c, s = jnp.cos(theta / 2), jnp.sin(theta / 2)
-        return jnp.array([[c, -s], [s, c]], dtype=jnp.complex128)
-
-    def rz(theta):
-        return jnp.diag(jnp.exp(jnp.array([-0.5j, 0.5j]) * theta))
-
     def u3(start):
-        return ry(block[start + 2]) @ rz(block[start + 1]) @ ry(block[start])
+        # Closed form of Ry(c) @ Rz(b) @ Ry(a), in application order.
+        # This avoids two tiny matrix products for every local triple.
+        a, b, c = block[start:start + 3]
+        cb, sb = jnp.cos(b / 2), jnp.sin(b / 2)
+        cs, ss = jnp.cos((a + c) / 2), jnp.sin((a + c) / 2)
+        cd, sd = jnp.cos((a - c) / 2), jnp.sin((a - c) / 2)
+        return jnp.array([
+            [cb * cs - 1j * sb * cd, -cb * ss + 1j * sb * sd],
+            [cb * ss + 1j * sb * sd, cb * cs + 1j * sb * cd],
+        ], dtype=jnp.complex128)
 
-    x = jnp.array([[0, 1], [1, 0]], dtype=jnp.complex128)
-    y = jnp.array([[0, -1j], [1j, 0]], dtype=jnp.complex128)
-    z = jnp.array([[1, 0], [0, -1]], dtype=jnp.complex128)
-    identity = jnp.eye(4, dtype=jnp.complex128)
-    unitary = jnp.kron(u3(0), u3(3))
-    for theta, pauli in zip(block[6:9], (x, y, z)):
-        rotation = (
-            jnp.cos(theta / 2) * identity
-            - 1j * jnp.sin(theta / 2) * jnp.kron(pauli, pauli)
-        )
-        unitary = rotation @ unitary
-    return jnp.kron(u3(9), u3(12)) @ unitary
+    # XX, YY and ZZ commute. In the even-parity sector, XX and YY
+    # have opposite signs; in the odd-parity sector their signs agree.
+    # Their product has entries only on the diagonal and antidiagonal.
+    x, y, z = block[6:9]
+    even_phase = jnp.exp(-0.5j * z)
+    odd_phase = jnp.conjugate(even_phase)
+    even_diagonal = even_phase * jnp.cos((x - y) / 2)
+    even_off_diagonal = -1j * even_phase * jnp.sin((x - y) / 2)
+    odd_diagonal = odd_phase * jnp.cos((x + y) / 2)
+    odd_off_diagonal = -1j * odd_phase * jnp.sin((x + y) / 2)
+    diagonal = jnp.array([
+        even_diagonal, odd_diagonal, odd_diagonal, even_diagonal,
+    ], dtype=jnp.complex128)
+    off_diagonal = jnp.array([
+        even_off_diagonal, odd_off_diagonal,
+        odd_off_diagonal, even_off_diagonal,
+    ], dtype=jnp.complex128)
+    pre = jnp.kron(u3(0), u3(3))
+    entangled = diagonal[:, None] * pre + off_diagonal[:, None] * pre[::-1]
+    return jnp.kron(u3(9), u3(12)) @ entangled
 
 
 def apply_unitary_layer(
@@ -215,7 +224,7 @@ def _prepare_base_config(
     vqe_batch_size: int | None = None,
 ) -> None:
     """Set values read by an imported split-stage module."""
-    import config_overparam as cfg
+    from common import config_overparam as cfg
 
     cfg.H_PARAM = float(h_param)
     if vqe_batch_size is not None:
@@ -232,11 +241,11 @@ def _load_base_stage_module(
     if stage not in ("vqe", "qfim"):
         raise ValueError(f"Unsupported base numerical stage: {stage!r}.")
     _prepare_base_config(h_param, vqe_batch_size)
-    from dpqc_backend import configure_jax_backend, resolve_stage_device
+    from common.runtime.dpqc_backend import configure_jax_backend, resolve_stage_device
 
     configure_jax_backend(resolve_stage_device(device, stage))
     module_name = (
-        "DPQC_overparam_vqe" if stage == "vqe" else "DPQC_overparam_qfim"
+        "dpqc_reset_vqe_runtime" if stage == "vqe" else "dpqc_reset_qfim_runtime"
     )
     if module_name in sys.modules:
         return importlib.reload(sys.modules[module_name])
@@ -299,7 +308,7 @@ def _install_reset_model(module: ModuleType) -> None:
                 apply_unitary=module.apply_unitary_on_rho, k=k,
             )
 
-        from dpqc_density_kernels import (
+        from common.numerics.dpqc_density_kernels import (
             apply_ry_density, apply_ryy_density, apply_rzz_density,
         )
 
@@ -376,6 +385,41 @@ def _install_reset_model(module: ModuleType) -> None:
         )
         return module._hermitian(rho_final)
 
+    def rho_system_sequential_dpqc(theta, n_layer: int):
+        """Evaluate the exact four-qubit state with the reset centre eliminated.
+
+        The centre enters each layer in |0>. Only the last pair (0, 4)
+        touches it, so its unitary followed by reset is the channel
+        K_a = <a|U_(0,4)|0> on wire 0. Keep both Kraus operators and all
+        60L angles. The existing five-qubit evaluator remains available for
+        QFIM and pre-reset ancilla diagnostics.
+        """
+        unitary_layers = _split_theta(theta, n_layer)
+        dim_system = 2 ** (NUM_SYSTEM_QUBITS - 1)
+        initial = module._RHO_KEEP_INIT.reshape(
+            (dim_system, 2, dim_system, 2)
+        )[:, 0, :, 0]
+
+        def one_layer(rho, layer_theta):
+            blocks = layer_theta.reshape((NUM_BLOCKS, PARAMS_PER_BLOCK))
+            for pair, block in zip(LAYER_PAIRS[:3], blocks[:3]):
+                rho = module.apply_unitary_on_rho(
+                    rho, unitary_block_matrix(block, jnp), pair,
+                    NUM_SYSTEM_QUBITS - 1,
+                )
+            unitary = unitary_block_matrix(blocks[3], jnp).reshape((2, 2, 2, 2))
+            # Indices: centre output a, wire-0 output i, wire-0 input j.
+            kraus = jnp.transpose(unitary[:, :, :, 0], (1, 0, 2))
+            output = jnp.einsum(
+                "aij,jrks,alk->irls", kraus,
+                rho.reshape((2, dim_system // 2, 2, dim_system // 2)),
+                kraus.conj(),
+            )
+            return output.reshape((dim_system, dim_system)), None
+
+        rho_final, _ = module.jax.lax.scan(one_layer, initial, unitary_layers)
+        return module._hermitian(rho_final)
+
     def ancilla_p1_sequential_dpqc(theta, n_layer: int):
         unitary_layers = _split_theta(theta, n_layer)
 
@@ -397,6 +441,7 @@ def _install_reset_model(module: ModuleType) -> None:
     module._apply_dynamic_delay_kraus = _apply_dynamic_delay_kraus
     module._rho5_after_layer = _rho5_after_layer
     module.rho_keep_sequential_dpqc = rho_keep_sequential_dpqc
+    module.rho_system_sequential_dpqc = rho_system_sequential_dpqc
     module.ancilla_p1_sequential_dpqc = ancilla_p1_sequential_dpqc
 
 
@@ -417,8 +462,9 @@ def reset_output_dir(h_param: float, *, root: Path | None = None) -> Path:
 def _configure_reset_output_paths(module: ModuleType) -> Path:
     """Redirect every split-stage result to the current circuit's directory."""
     save_dir = reset_output_dir(module.h_param)
-    energy_fig_dir = save_dir / "energy_figures"
-    qfim_fig_dir = save_dir / "qfim_figures"
+    figures_dir = save_dir / "figures"
+    energy_fig_dir = figures_dir / "energy"
+    qfim_fig_dir = figures_dir / "qfim"
     numerical_results_dir = save_dir / "numerical_results"
     energy_results_dir = numerical_results_dir / "energy"
     qfim_results_dir = numerical_results_dir / "qfim"
@@ -427,6 +473,8 @@ def _configure_reset_output_paths(module: ModuleType) -> Path:
         save_dir,
         energy_fig_dir,
         qfim_fig_dir,
+        figures_dir / "hessian",
+        figures_dir / "hs",
         numerical_results_dir,
         energy_results_dir,
         qfim_results_dir,

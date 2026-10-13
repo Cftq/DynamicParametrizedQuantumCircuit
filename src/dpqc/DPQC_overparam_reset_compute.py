@@ -4,8 +4,15 @@
 
 The default ``analysis`` stage runs only random-point QFIM and Hessian
 calculations. It never runs VQE training and needs no trained parameters.
+At each depth and trial ID, VQE starts and random QFIM/Hessian evaluation
+points share the same persisted layer parameters as Unitary-PQC. Increasing
+depth preserves the existing layer blocks. Set --parameter-seed and optionally
+--parameter-bank-dir identically for both launchers and independent stages.
 Training lives in DPQC_overparam_reset_vqe.py; circuit/model definitions live
-in dpqc_reset_model.py. Each pair block applies independent RY-RZ-RY rotations
+in dpqc_reset_model.py. Training uses the shared VQE_EARLY_STOPPING_* settings
+in config_overparam.py. For every h, the defaults are a maximum of 10,000
+updates (STEPS) with early stopping enabled. Each pair block
+applies independent RY-RZ-RY rotations
 on both wires, then RXX-RYY-RZZ, then independent RY-RZ-RY rotations on both
 wires (15 angles per block, 60 per layer). The fixed Rx(pi) reset is unchanged.
 Archives from the former 12*L circuit are incompatible with this model.
@@ -35,6 +42,7 @@ For saved-data visualization (no training or analysis recomputation):
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,8 +52,10 @@ if str(_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(_MODULE_DIR))
 
 import dpqc_reset_model as _model
-import dpqc_backend
-import dpqc_wsl
+from common.runtime import dpqc_backend
+from common.runtime import dpqc_wsl
+from common.runtime.dpqc_backend import report_process_failure
+from common.runtime.shared_parameters import add_parameter_arguments
 
 # Preserve the documented circuit-builder API of this former combined file.
 MODEL_ID = _model.MODEL_ID
@@ -70,24 +80,39 @@ def _parse_cli_args(argv=None):
     )
     parser.add_argument(
         "--vqe-batch-size", type=_model._positive_int, default=default_batch,
-        help="Training batch size; used only with --stage vqe/all.",
+        help=(
+            "Maximum parallel VQE trials per batch; converged trials are "
+            "removed at each stopping check. Used only with --stage vqe/all."
+        ),
     )
     dpqc_backend.add_device_argument(parser)
+    add_parameter_arguments(parser)
     return parser.parse_args(argv)
 
 
 def _launch_stage_subprocess(stage, args) -> int:
     if stage not in ("vqe", "qfim", "hessian"):
         raise ValueError(f"Unsupported numerical stage: {stage!r}")
+    device = dpqc_backend.resolve_stage_device(args.device, stage)
     command = [
         sys.executable, str(_MODULE_DIR / f"DPQC_overparam_reset_{stage}.py"),
         "--h-param", str(args.h_param),
-        "--device", dpqc_backend.resolve_stage_device(args.device, stage),
+        "--device", device,
     ]
+    for name in ("parameter_seed", "parameter_bank_dir"):
+        value = getattr(args, name, None)
+        if value is not None:
+            command.extend(("--" + name.replace("_", "-"), str(value)))
     if stage == "vqe":
         command.extend(("--vqe-batch-size", str(args.vqe_batch_size)))
-    completed = subprocess.run(command, check=False)
-    return int(completed.returncode)
+    environment = os.environ.copy()
+    environment["PYTHONFAULTHANDLER"] = "1"
+    completed = subprocess.run(command, check=False, env=environment)
+    return_code = int(completed.returncode)
+    report_process_failure(
+        return_code, context=f"{stage.upper()} stage (h={args.h_param:g}, device={device})",
+    )
+    return return_code
 
 
 def main(argv=None) -> int:

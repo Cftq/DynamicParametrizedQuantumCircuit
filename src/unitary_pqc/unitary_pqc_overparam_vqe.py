@@ -23,6 +23,8 @@ def main(argv=None) -> int:
         h_param=args.h_param,
         vqe_batch_size=args.vqe_batch_size,
         device=args.device,
+        parameter_seed=args.parameter_seed,
+        parameter_bank_dir=args.parameter_bank_dir,
     )
     print(f"Saved VQE numerical results to: {archive_path}")
     return 0
@@ -33,6 +35,8 @@ def run_unitary_pqc_vqe_stage(
     h_param: Optional[float] = None,
     vqe_batch_size: Optional[int] = None,
     device: Optional[str] = None,
+    parameter_seed=None,
+    parameter_bank_dir=None,
 ) -> str:
     """Train once and save the float64 archive consumed by later analyses."""
     if __package__:
@@ -41,7 +45,10 @@ def run_unitary_pqc_vqe_stage(
         from unitary_pqc_overparam_cli import load_stage_common
 
     _common = load_stage_common("vqe", device)
-    _common.configure_unitary_pqc_overparam(h_value=h_param)
+    _common.configure_unitary_pqc_overparam(
+        h_value=h_param, parameter_seed=parameter_seed,
+        parameter_bank_dir=parameter_bank_dir,
+    )
     run_vqe_optimization(vqe_batch_size=vqe_batch_size)
     return _common.os.path.join(
         _common.energy_results_dir, "vqe_optimization_results.npz"
@@ -88,88 +95,44 @@ def make_vqe_batch_runner(
     num_steps: int,
     sample_iterations,
     optimizer,
+    early_stopping=None,
+    return_stop_info=False,
 ):
-    """Compile a fixed-size batch of independent Unitary-PQC VQE runs.
+    """Build parallel Unitary-PQC VQE runs with independent stopping.
 
     The trace convention intentionally matches the historical Unitary-PQC
     archive: index ``t`` stores energy/gradient data at ``theta_t`` before the
-    corresponding optimizer update, while ``theta_final`` is ``theta_steps``.
+    corresponding optimizer update, while ``theta_final`` is the terminal
+    state (``theta_steps`` when the full budget is used). After convergence,
+    subsequent history and sample slots repeat the terminal state.
     """
     if __package__:
         from . import unitary_pqc_overparam_common as _common
     else:
         import unitary_pqc_overparam_common as _common
-    import optax
+    from common.runtime.vqe_early_stopping import (
+        EarlyStoppingConfig,
+        make_early_stopping_batch_runner,
+    )
     current_layer = int(current_layer)
     num_steps = int(num_steps)
-    num_total_params = _common.num_params_per_layer * current_layer
-    sample_slot_by_iteration = _vqe_sample_slot_by_iteration(
+    _vqe_sample_slot_by_iteration(
         num_steps,
         sample_iterations,
     )
-    scan_sample_slots = _common.jnp.asarray(
-        sample_slot_by_iteration,
-        dtype=_common.jnp.int32,
+    return make_early_stopping_batch_runner(
+        energy_fn=_common.make_energy_fn_for_layer(current_layer),
+        wrap_fn=_common.wrap_to_pi,
+        optimizer=optimizer,
+        num_steps=num_steps,
+        sample_iterations=sample_iterations,
+        config=(
+            EarlyStoppingConfig.from_config(_common.cfg)
+            if early_stopping is None else early_stopping
+        ),
+        history_includes_endpoint=False,
+        return_stop_info=return_stop_info,
     )
-    num_samples = int(_common.np.asarray(sample_iterations).size)
-    energy_and_grad = _common.jax.value_and_grad(
-        _common.make_energy_fn_for_layer(current_layer)
-    )
-
-    def optimize_one_run(theta_initial: jnp.ndarray):
-        theta = _common.jnp.asarray(theta_initial, dtype=_common.REAL_DTYPE)
-        opt_state = optimizer.init(theta)
-        theta_samples = _common.jnp.zeros(
-            (num_samples, num_total_params),
-            dtype=_common.REAL_DTYPE,
-        )
-
-        def one_step(carry, sample_slot):
-            theta_old, opt_state_old, theta_samples_old = carry
-            energy, grad = energy_and_grad(theta_old)
-            grad_norm = _common.jnp.linalg.norm(grad)
-            updates, opt_state_new = optimizer.update(
-                grad,
-                opt_state_old,
-                theta_old,
-            )
-            theta_new = _common.wrap_to_pi(
-                optax.apply_updates(theta_old, updates)
-            )
-
-            theta_samples_new = _common.jax.lax.cond(
-                sample_slot >= 0,
-                lambda buffer: buffer.at[sample_slot].set(theta_old),
-                lambda buffer: buffer,
-                theta_samples_old,
-            )
-            new_carry = (
-                theta_new,
-                opt_state_new,
-                theta_samples_new,
-            )
-            return new_carry, (energy, grad_norm)
-
-        (
-            (
-                theta_final,
-                _,
-                theta_samples_final,
-            ),
-            (energy_trace, grad_norm_trace),
-        ) = _common.jax.lax.scan(
-            one_step,
-            (theta, opt_state, theta_samples),
-            scan_sample_slots,
-        )
-        return (
-            theta_final,
-            energy_trace,
-            grad_norm_trace,
-            theta_samples_final,
-        )
-
-    return _common.jax.jit(_common.jax.vmap(optimize_one_run))
 
 
 def _pad_vqe_theta_batch(
@@ -221,14 +184,18 @@ def run_vqe_optimization(
     ``save_circuits`` is retained for call compatibility. Circuit drawing is
     now always deferred to
     ``unitary_pqc_overparam_draw_circuits.py``.
-    Independent trials are compiled as ``jit(vmap(scan))`` batches.
+    Active trials execute in parallel up to the configured batch size. At
+    convergence checks, stopped trials are removed from subsequent intervals.
     """
     if __package__:
         from . import unitary_pqc_overparam_common as _common
     else:
         import unitary_pqc_overparam_common as _common
     import optax
-
+    from common.runtime.vqe_early_stopping import EarlyStoppingConfig
+    early_stopping = EarlyStoppingConfig.from_config(_common.cfg)
+    _common.vqe_early_stopping_metadata = early_stopping.metadata()
+    print(f"VQE execution: {early_stopping.execution_mode}")
 
     effective_batch_size = _resolve_vqe_batch_size(vqe_batch_size)
     if int(_common.num_runs) <= 0:
@@ -285,6 +252,7 @@ def run_vqe_optimization(
     _common.optimizer = optax.adam(learning_rate=_common.lr)
 
     _common.theta_history = {L: [] for L in _common.layer_list}  # final theta of each run
+    _common.theta_initial_by_layer = {}
     _common.best_theta_by_layer = {}
 
     # Final RMS wrapped parameter distance per layer (distribution over runs)
@@ -293,6 +261,9 @@ def run_vqe_optimization(
 
     _common.energy_traces_by_layer = {}
     _common.grad_norm_traces_by_layer = {}  # L -> (num_runs, steps) gradient-norm traces
+    _common.stop_steps_by_layer = {}
+    _common.stopped_early_by_layer = {}
+    _common.final_energies_by_layer = {}
 
     # Sampled optimization-time states feed the post-VQE matrix analyses.
     _common.sample_every = _common.cfg.SAMPLE_EVERY
@@ -318,49 +289,52 @@ def run_vqe_optimization(
             num_steps=_common.steps,
             sample_iterations=_common.sample_iters,
             optimizer=_common.optimizer,
+            early_stopping=early_stopping,
+            return_stop_info=True,
+        )
+        # Keep final-energy evaluation within the configured device batch size.
+        evaluate_final_energy = _common.jax.jit(_common.jax.vmap(
+            _common.make_energy_fn_for_layer(current_layer)
+        ))
+
+        # The same trial/layer blocks initialize every depth and numerical
+        # stage; all parameters, including the inherited prefix, are trained.
+        theta_initial = _common.get_parameter_bank().get(
+            current_layer, _common.num_runs,
+        )
+        _common.theta_initial_by_layer[current_layer] = theta_initial.copy()
+        theta_initial_runs = _common.jnp.asarray(
+            theta_initial, dtype=_common.REAL_DTYPE,
         )
 
-        # Generate every run before batching so batch size never changes the
-        # historical random-key sequence or run ordering.
-        base_key = _common.jax.random.PRNGKey(current_layer * 1000)
-        keys = _common.jax.random.split(base_key, _common.num_runs)
-        theta_initial_runs = _common.jnp.stack(
-            [
-                _common.jax.random.uniform(
-                    keys[run_index],
-                    shape=(num_total_params,),
-                    minval=-_common.jnp.pi,
-                    maxval=_common.jnp.pi,
-                    dtype=_common.REAL_DTYPE,
-                )
-                for run_index in range(_common.num_runs)
-            ],
-            axis=0,
+        output_parts = tuple([] for _ in range(7))
+        output_dtypes = (_common.NP_REAL_DTYPE,) * 4 + (
+            _common.NP_INT_DTYPE, _common.np.bool_, _common.NP_REAL_DTYPE,
         )
-
-        output_parts = tuple([] for _ in range(4))
         batch_starts = range(0, _common.num_runs, effective_batch_size)
         for batch_start in _common.tqdm(
             batch_starts,
             total=(_common.num_runs + effective_batch_size - 1) // effective_batch_size,
-            desc=(
-                f"Run batches (L={current_layer}, "
-                f"batch={effective_batch_size})"
-            ),
+            desc=f"Run batches (L={current_layer}, batch={effective_batch_size})",
             unit="batch",
             leave=False,
         ):
             batch_end = min(batch_start + effective_batch_size, _common.num_runs)
-            theta_batch, valid_count = _pad_vqe_theta_batch(
-                theta_initial_runs[batch_start:batch_end],
-                effective_batch_size,
-            )
-            host_outputs = _common.jax.device_get(run_vqe_batch(theta_batch))
-            for parts, values in zip(output_parts, host_outputs):
+            theta_batch = theta_initial_runs[batch_start:batch_end]
+            valid_count = batch_end - batch_start
+            if not early_stopping.enabled:
+                theta_batch, valid_count = _pad_vqe_theta_batch(
+                    theta_batch, effective_batch_size,
+                )
+            batch_outputs = run_vqe_batch(theta_batch)
+            host_outputs = _common.jax.device_get((
+                *batch_outputs, evaluate_final_energy(batch_outputs[0]),
+            ))
+            for parts, values, dtype in zip(output_parts, host_outputs, output_dtypes):
                 parts.append(
                     _common.np.asarray(
                         values[:valid_count],
-                        dtype=_common.NP_REAL_DTYPE,
+                        dtype=dtype,
                     )
                 )
 
@@ -369,6 +343,9 @@ def run_vqe_optimization(
             energy_data,
             gradnorm_data,
             theta_sample_data,
+            stop_steps_data,
+            stopped_early_data,
+            final_energies,
         ) = (
             _common.np.concatenate(parts, axis=0)
             for parts in output_parts
@@ -378,6 +355,9 @@ def run_vqe_optimization(
             (_common.num_runs, _common.steps),
             (_common.num_runs, _common.steps),
             (_common.num_runs, _common.sample_iters.size, num_total_params),
+            (_common.num_runs,),
+            (_common.num_runs,),
+            (_common.num_runs,),
         )
         actual_shapes = tuple(
             array.shape
@@ -386,6 +366,9 @@ def run_vqe_optimization(
                 energy_data,
                 gradnorm_data,
                 theta_sample_data,
+                stop_steps_data,
+                stopped_early_data,
+                final_energies,
             )
         )
         if actual_shapes != expected_shapes:
@@ -394,7 +377,18 @@ def run_vqe_optimization(
                 f"{actual_shapes} != {expected_shapes}."
             )
 
-        final_energies = energy_data[:, -1]
+        # The historical trace ends before the final optimizer update. Evaluate
+        # the actual terminal parameters for final statistics and best-run choice.
+        _common.final_energies_by_layer[current_layer] = final_energies
+        _common.stop_steps_by_layer[current_layer] = stop_steps_data
+        _common.stopped_early_by_layer[current_layer] = stopped_early_data
+        print(
+            f"L={current_layer}: {int(_common.np.sum(stopped_early_data))}"
+            f"/{_common.num_runs} runs converged early; updates "
+            f"{int(_common.np.min(stop_steps_data))}"
+            f"..{int(_common.np.max(stop_steps_data))} (budget={_common.steps})",
+            flush=True,
+        )
         finite_run_indices = _common.np.flatnonzero(_common.np.isfinite(final_energies))
         if finite_run_indices.size == 0:
             raise FloatingPointError(
@@ -435,11 +429,14 @@ def run_vqe_optimization(
         _common.success_rates_history[current_layer] = success_rate_per_step
 
         _common.final_stats["layer"].append(current_layer)
-        _common.final_stats["success_rate"].append(success_rate_per_step[-1])
-        _common.final_stats["mean_energy"].append(mean_trace[-1])
-        _common.final_stats["std_energy"].append(std_trace[-1])
+        _common.final_stats["success_rate"].append(_common.np.mean(
+            _common.np.abs(final_energies - _common.smallest_eigval)
+            <= _common.tolerance
+        ))
+        _common.final_stats["mean_energy"].append(_common.np.mean(final_energies))
+        _common.final_stats["std_energy"].append(_common.np.std(final_energies))
 
-        del run_vqe_batch
+        del run_vqe_batch, evaluate_final_energy
         _common._release_jax_compilation_cache()
 
     _common.save_unitary_vqe_results()

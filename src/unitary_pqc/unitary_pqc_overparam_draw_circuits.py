@@ -28,15 +28,14 @@ from pathlib import Path
 
 _MODULE_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _MODULE_DIR.parent
-_COMMON_DIR = _SRC_DIR / "common"
 _PROJECT_ROOT = _SRC_DIR.parent
-for _path in (_MODULE_DIR, _COMMON_DIR):
+for _path in (_MODULE_DIR, _SRC_DIR):
     _path_string = str(_path)
     if _path_string not in sys.path:
         sys.path.insert(0, _path_string)
 
 
-import config_overparam as cfg
+from common import config_overparam as cfg
 from unitary_pqc_model import (
     ANSATZ_NAME,
     LAYER_PAIRS,
@@ -52,7 +51,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from plot import CIRCUIT_SAVE_PDF, CIRCUIT_SAVE_PNG, SAVE_DPI
+from common.plot import CIRCUIT_SAVE_PDF, CIRCUIT_SAVE_PNG, SAVE_DPI
 from qiskit import QuantumCircuit
 from qiskit.circuit import Parameter
 from qiskit.visualization import circuit_drawer

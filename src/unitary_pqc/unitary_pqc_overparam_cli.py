@@ -10,13 +10,14 @@ import math
 import sys
 from pathlib import Path
 
-_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
-if str(_COMMON_DIR) not in sys.path:
-    sys.path.insert(0, str(_COMMON_DIR))
+_SRC_DIR = Path(__file__).resolve().parent.parent
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
-import config_overparam as cfg
-import dpqc_backend
-import dpqc_wsl
+from common import config_overparam as cfg
+from common.runtime import dpqc_backend
+from common.runtime import dpqc_wsl
+from common.runtime.shared_parameters import add_parameter_arguments
 
 
 def _positive_int(value: str) -> int:
@@ -49,6 +50,7 @@ def _resolve_h_param(value) -> float:
 
 def _add_stage_options(parser, *, training=False, analysis=False, qfim=False):
     dpqc_backend.add_device_argument(parser)
+    add_parameter_arguments(parser)
     parser.add_argument(
         "--h-param", type=_finite_float, default=None,
         help="Hamiltonian parameter h (default: config_overparam.H_PARAM).",
@@ -57,7 +59,10 @@ def _add_stage_options(parser, *, training=False, analysis=False, qfim=False):
         parser.add_argument(
             "--vqe-batch-size", type=_positive_int,
             default=int(getattr(cfg, "VQE_BATCH_SIZE", 5)),
-            help="Number of independent VQE trials per batch; training only.",
+            help=(
+                "Maximum parallel VQE trials per batch; converged trials are "
+                "removed at each stopping check. Training only."
+            ),
         )
     if analysis:
         parser.add_argument(

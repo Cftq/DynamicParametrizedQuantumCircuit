@@ -23,6 +23,8 @@ def main(argv=None) -> int:
         h_param=args.h_param,
         analysis_batch_size=args.analysis_batch_size,
         device=args.device,
+        parameter_seed=args.parameter_seed,
+        parameter_bank_dir=args.parameter_bank_dir,
     )
     print(f"Saved Hessian numerical results to: {result['hessian_results_dir']}")
     return 0
@@ -33,6 +35,8 @@ def run_unitary_pqc_hessian_stage(
     h_param: Optional[float] = None,
     analysis_batch_size: Optional[int] = None,
     device: Optional[str] = None,
+    parameter_seed=None,
+    parameter_bank_dir=None,
 ) -> dict:
     """Compute signed Hessians independently of VQE and QFIM stages."""
     if __package__:
@@ -44,7 +48,10 @@ def run_unitary_pqc_hessian_stage(
     effective_analysis_batch_size = _common._resolve_analysis_batch_size(
         analysis_batch_size
     )
-    _common.configure_unitary_pqc_overparam(h_value=h_param)
+    _common.configure_unitary_pqc_overparam(
+        h_value=h_param, parameter_seed=parameter_seed,
+        parameter_bank_dir=parameter_bank_dir,
+    )
     archive_path = run_random_hessian_analysis(
         analysis_batch_size=effective_analysis_batch_size,
     )
@@ -157,7 +164,7 @@ def run_random_hessian_analysis(
             "UNITARY_PQC_QFIM_SPARSE_STEP."
         )
     _common.NUM_QFIM_SAMPLES = _common.cfg.NUM_QFIM_SAMPLES
-    _common.QFIM_SAMPLE_SEED_BASE = _common.cfg.UNITARY_PQC_QFIM_SAMPLE_SEED_BASE
+    _common.QFIM_SAMPLE_SEED_BASE = _common.get_parameter_bank().seed
     _common.QFIM_EFFECTIVE_RANK_THRESHOLD = _common.cfg.QFIM_EFFECTIVE_RANK_THRESHOLD
     _common.hessian_random_thetas_by_layer = {}
     _common.hessian_by_layer = {}
@@ -166,17 +173,9 @@ def run_random_hessian_analysis(
     _common._ensure_unitary_result_dirs()
     # tqdm: Layers (Hessian)
     for L in _common.tqdm(_common.qfim_layer_list, desc="Layers (Hessian)", unit="layer"):
-        num_params = _common.num_params_per_layer * L
-
-        key_L = _common.jax.random.PRNGKey(_common.QFIM_SAMPLE_SEED_BASE + int(L))
-        thetas_L = _common.jax.random.uniform(
-            key_L,
-            shape=(_common.NUM_QFIM_SAMPLES, num_params),
-            minval=-_common.jnp.pi,
-            maxval=_common.jnp.pi,
-            dtype=_common.REAL_DTYPE,
+        _common.hessian_random_thetas_by_layer[L] = _common.get_parameter_bank().get(
+            L, _common.NUM_QFIM_SAMPLES,
         )
-        _common.hessian_random_thetas_by_layer[L] = _common.np.asarray(_common.jax.device_get(thetas_L), dtype=_common.NP_REAL_DTYPE)
 
         # --------------------------
         # Full signed energy Hessian at the same random points as the QFIM.
@@ -211,6 +210,7 @@ def run_random_hessian_analysis(
 
     _common.save_npz_result(
         _common.os.path.join(_common.hessian_results_dir, "hessian_random_points.npz"),
+        **_common.parameter_metadata(_common.NUM_QFIM_SAMPLES),
         schema_version=_common.np.asarray(
             _common.HESSIAN_RANDOM_SCHEMA_VERSION,
             dtype=_common.NP_INT_DTYPE,

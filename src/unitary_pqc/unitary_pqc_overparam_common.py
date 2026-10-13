@@ -18,16 +18,16 @@ from typing import Optional
 
 _MODULE_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _MODULE_DIR.parent
-_COMMON_DIR = _SRC_DIR / "common"
 _PROJECT_ROOT = _SRC_DIR.parent
-for _path in (_MODULE_DIR, _COMMON_DIR):
+for _path in (_MODULE_DIR, _SRC_DIR):
     _path_str = str(_path)
     if _path_str not in sys.path:
         sys.path.insert(0, _path_str)
 
 
-import config_overparam as cfg
+from common import config_overparam as cfg
 import unitary_pqc_model as circuit_model
+from common.runtime.shared_parameters import ParameterBank, resolve_parameter_seed
 
 from unitary_pqc_model import (
     ANSATZ_NAME,
@@ -76,7 +76,7 @@ def _resolve_h_param(cli_value: Optional[float]) -> float:
 # ------------------------------------------------------------
 # IMPORTANT: env vars should be set BEFORE importing jax
 # ------------------------------------------------------------
-from dpqc_backend import configure_jax_backend, initialize_jax_backend
+from common.runtime.dpqc_backend import configure_jax_backend, initialize_jax_backend
 
 # Numerical stage entry points select their device before importing this
 # module. Direct imports (including plotting) retain the CPU default.
@@ -94,13 +94,13 @@ import jax
 
 JAX_DEVICE = initialize_jax_backend()
 
-import plot as plot_style
-from hamiltonian import (
+from common import plot as plot_style
+from common.numerics.hamiltonian import (
     PAULI,
     build_H_matrix_jax,
     hamiltonian_terms,
 )
-from qfim import (
+from common.numerics.qfim import (
     effective_rank_from_eigvals,
     hermitian as _hermitian,
     hermitian_eigvals_desc,
@@ -244,7 +244,10 @@ HESSIAN_CONDITION_NUMBER_DEFINITION = (
 EIG_SUM_EPS = cfg.EIG_SUM_EPS
 QFIM_EIG_PLOT_EPS = cfg.QFIM_EIG_PLOT_EPS
 NUM_QFIM_SAMPLES = cfg.NUM_QFIM_SAMPLES
-QFIM_SAMPLE_SEED_BASE = cfg.UNITARY_PQC_QFIM_SAMPLE_SEED_BASE
+QFIM_SAMPLE_SEED_BASE = resolve_parameter_seed()
+_parameter_seed = None
+_parameter_bank_dir = None
+_parameter_bank = None
 PURE_QFIM_LAYER_THRESHOLD = cfg.PURE_QFIM_LAYER_THRESHOLD
 RED_JVP_CHUNK = cfg.RED_JVP_CHUNK
 key = None
@@ -261,6 +264,7 @@ energy_mean_history = {}
 energy_std_history = {}
 final_stats = {}
 theta_history = {}
+theta_initial_by_layer = {}
 best_theta_by_layer = {}
 final_theta_wrapped_rmsdist_by_layer = {}
 energy_traces_by_layer = {}
@@ -336,6 +340,21 @@ def save_npz_result(outpath: str, **arrays) -> None:
     if outdir:
         os.makedirs(outdir, exist_ok=True)
     np.savez(outpath, **arrays)
+
+
+def get_parameter_bank() -> ParameterBank:
+    """Lazily open the shared trial/layer bank only for numerical work."""
+    global _parameter_bank
+    if _parameter_bank is None:
+        _parameter_bank = ParameterBank(
+            _parameter_bank_dir, seed=_parameter_seed,
+            parameters_per_layer=num_params_per_layer,
+        )
+    return _parameter_bank
+
+
+def parameter_metadata(num_trials: int) -> dict:
+    return get_parameter_bank().metadata(num_trials)
 
 
 def _validated_qfim_layers(
@@ -543,6 +562,7 @@ def save_qfim_random_point_results_by_keep(
             f"qfim_random_points_{keep_key}.npz",
         )
         arrays = {
+            **parameter_metadata(NUM_QFIM_SAMPLES),
             "schema_version": np.asarray(1, dtype=NP_INT_DTYPE),
             "ansatz": np.asarray(ANSATZ_NAME),
             "analysis_kind": np.asarray("random_points"),
@@ -1393,6 +1413,8 @@ def _qfim_history_plot_iterations(sample_iters_for_plot) -> np.ndarray:
 def configure_unitary_pqc_overparam(
     *,
     h_value: Optional[float] = None,
+    parameter_seed=None,
+    parameter_bank_dir=None,
 ) -> None:
     """Initialize runtime constants, backend settings, Hamiltonian, and initial state."""
     global REAL_DTYPE, COMPLEX_DTYPE, NP_REAL_DTYPE, NP_COMPLEX_DTYPE, NP_INT_DTYPE, INCH_PER_CM
@@ -1412,6 +1434,11 @@ def configure_unitary_pqc_overparam(
     global qfim_rank_dir, qfim_rank_random_dir
     global hs_eigs_dir, hs_eigs_reduced_0123_dir
     global hs_rank_dir, hs_rank_random_dir
+    global _parameter_seed, _parameter_bank_dir, _parameter_bank, QFIM_SAMPLE_SEED_BASE
+    _parameter_seed = resolve_parameter_seed(parameter_seed)
+    _parameter_bank_dir = parameter_bank_dir
+    _parameter_bank = None
+    QFIM_SAMPLE_SEED_BASE = _parameter_seed
     # ============================================================
     # DPQC optimization + plots + QFIM rank (pure + reduced)
     #
@@ -1611,6 +1638,27 @@ def save_unitary_vqe_results() -> str:
 
     save_npz_result(
         outpath,
+        **parameter_metadata(num_runs),
+        **vqe_early_stopping_metadata,
+        history_includes_endpoint=np.asarray(False, dtype=np.bool_),
+        **{
+            f"L{int(L)}_stop_steps": np.asarray(
+                stop_steps_by_layer[int(L)], dtype=NP_INT_DTYPE,
+            )
+            for L in layer_list
+        },
+        **{
+            f"L{int(L)}_stopped_early": np.asarray(
+                stopped_early_by_layer[int(L)], dtype=np.bool_,
+            )
+            for L in layer_list
+        },
+        **{
+            f"L{int(L)}_final_energies": np.asarray(
+                final_energies_by_layer[int(L)], dtype=NP_REAL_DTYPE,
+            )
+            for L in layer_list
+        },
         ansatz=np.asarray(ANSATZ_NAME),
         num_params_per_layer=np.asarray(
             num_params_per_layer,
@@ -1637,6 +1685,12 @@ def save_unitary_vqe_results() -> str:
             final_stats["std_energy"],
             dtype=NP_REAL_DTYPE,
         ),
+        **{
+            f"L{int(L)}_theta_initial": np.asarray(
+                theta_initial_by_layer[int(L)], dtype=NP_REAL_DTYPE,
+            )
+            for L in layer_list
+        },
         **{
             f"L{int(L)}_theta_history": np.asarray(
                 theta_history[int(L)],
@@ -1874,6 +1928,10 @@ def load_unitary_vqe_samples(inpath: Optional[str] = None) -> str:
 
 def plot_vqe_optimization_results() -> None:
     """Generate VQE energy, gradient, final-error, and success-rate plots."""
+    from common.analysis.energy.vqe_stopping_results import history_xlabel
+    history_axis_label = history_xlabel(
+        globals().get("stopping_metadata", {"has_early_stops": False})
+    )
     # Plotting helpers (violin)
     # ==============================
     os.makedirs(save_dir, exist_ok=True)
@@ -1917,11 +1975,10 @@ def plot_vqe_optimization_results() -> None:
         )
         _style_violin(vp, facecolor=color, edgecolor=color, alpha=0.20, linewidth=1.0, linecolor=color)
 
-    plt.xlabel("Iterations")
+    plt.xlabel(history_axis_label)
     plt.ylabel(r"Absolute error  $|E(\theta) - E_{\mathrm{GT}}|$")
     set_prx_title(f"Loss history over {num_runs} runs")
     xtick_labels = [str(t) for t in sample_iters]
-    xtick_labels[-1] = str(steps)
     plt.xticks(x_groups, xtick_labels, rotation=45, ha="right")
 
     plt.yscale("log")
@@ -1964,11 +2021,10 @@ def plot_vqe_optimization_results() -> None:
         )
         _style_violin(vp, facecolor=color, edgecolor=color, alpha=0.20, linewidth=1.0, linecolor=color)
 
-    plt.xlabel("Iterations")
+    plt.xlabel(history_axis_label)
     plt.ylabel(r"Gradient norm  $\|\nabla_\theta E(\theta)\|_2$")
     set_prx_title(f"Gradient-norm history over {num_runs} runs")
     xtick_labels = [str(t) for t in sample_iters]
-    xtick_labels[-1] = str(steps)
     plt.xticks(x_groups, xtick_labels, rotation=45, ha="right")
 
     plt.yscale("log")
@@ -2019,7 +2075,7 @@ def plot_vqe_optimization_results() -> None:
             alpha=0.15,
         )
 
-    plt.xlabel("Iterations")
+    plt.xlabel(history_axis_label)
     plt.ylabel(r"Absolute Error  $|E - E_{\mathrm{GT}}|$")
     set_prx_title(rf"Error (log-mean $\pm$ log-std over {num_runs} runs)")
     plt.legend(bbox_to_anchor=(1.05, 1), loc="upper left")

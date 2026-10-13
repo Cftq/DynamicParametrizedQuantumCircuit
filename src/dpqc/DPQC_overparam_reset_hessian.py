@@ -2,8 +2,8 @@
 # coding: utf-8
 """Compute reset-DPQC energy Hessians without VQE or QFIM execution.
 
-This entry point fixes the shared Hessian program's model to dpqc_reset. It
-saves signed matrices and random parameters under
+This entry point uses the reset-specific Hessian runtime. It saves signed
+matrices and parameters from the shared parameter bank under
 figs/dpqc_reset/u3_cartan/h_<h>/numerical_results/hessian by default. Neither trained
 parameters nor a VQE archive are required. Plot these saved matrices with
 DPQC_overparam_reset_visualize.py --hessian-only --reuse-hessian-results.
@@ -14,7 +14,6 @@ DPQC_overparam_reset_visualize.py --hessian-only --reuse-hessian-results.
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from pathlib import Path
 
@@ -23,15 +22,37 @@ if str(_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(_MODULE_DIR))
 
 import dpqc_reset_model as _model
-from dpqc_backend import add_device_argument, resolve_stage_device
-from dpqc_wsl import maybe_relaunch_in_wsl
+from common.runtime.dpqc_backend import (
+    add_device_argument, configure_jax_backend, initialize_jax_backend,
+    resolve_stage_device,
+)
+from common.runtime.dpqc_wsl import maybe_relaunch_in_wsl
+from common.runtime.shared_parameters import add_parameter_arguments
 
 
-def _nonnegative_int(value):
-    parsed = int(value)
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("value must be a nonnegative integer")
-    return parsed
+def run_hessian(
+    *, h_param=None, device=None, output_dir=None, layers=None,
+    num_samples=None, hvp_chunk_size=None,
+    parameter_seed=None, parameter_bank_dir=None,
+) -> int:
+    """Evaluate the shared bank points using the reset-specific runtime."""
+    configure_jax_backend(resolve_stage_device(device, "hessian"))
+    import dpqc_reset_hessian_runtime as runtime
+    initialize_jax_backend()
+
+    default_h, _ = _model._default_config_values()
+    runtime.run_hessian_analysis(
+        h_param=default_h if h_param is None else h_param,
+        output_dir=output_dir,
+        layers=layers,
+        num_samples=runtime.DEFAULT_NUM_SAMPLES if num_samples is None else num_samples,
+        hvp_chunk_size=(
+            runtime.DEFAULT_HVP_CHUNK_SIZE if hvp_chunk_size is None else hvp_chunk_size
+        ),
+        parameter_seed=parameter_seed,
+        parameter_bank_dir=parameter_bank_dir,
+    )
+    return 0
 
 
 def main(argv=None) -> int:
@@ -42,7 +63,7 @@ def main(argv=None) -> int:
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--layers", default=None, help="Comma-separated positive layers.")
     parser.add_argument("--num-samples", type=_model._positive_int, default=None)
-    parser.add_argument("--seed-base", type=_nonnegative_int, default=None)
+    add_parameter_arguments(parser)
     parser.add_argument("--hvp-chunk-size", type=_model._positive_int, default=None)
     args = parser.parse_args(argv)
     args.device = resolve_stage_device(args.device, "hessian")
@@ -51,18 +72,19 @@ def main(argv=None) -> int:
     )
     if wsl_returncode is not None:
         return wsl_returncode
-    command = [
-        sys.executable, str(_MODULE_DIR / "DPQC_overparam_hessian.py"),
-        "--output-family", _model.OUTPUT_FAMILY, "--h-param", str(args.h_param),
-    ]
-    if args.device is not None:
-        command.extend(("--device", args.device))
-    for name in ("output_dir", "layers", "num_samples", "seed_base", "hvp_chunk_size"):
-        value = getattr(args, name)
-        if value is not None:
-            command.extend(("--" + name.replace("_", "-"), str(value)))
-    completed = subprocess.run(command, check=False)
-    return int(completed.returncode)
+    configure_jax_backend(args.device)
+    if args.layers is not None:
+        # Use the same validation as the numerical runtime, after backend routing.
+        import dpqc_reset_hessian_runtime as runtime
+        layers = runtime._parse_layer_list(args.layers)
+    else:
+        layers = None
+    return run_hessian(
+        h_param=args.h_param, device=args.device, output_dir=args.output_dir,
+        layers=layers, num_samples=args.num_samples, hvp_chunk_size=args.hvp_chunk_size,
+        parameter_seed=args.parameter_seed, parameter_bank_dir=args.parameter_bank_dir,
+    )
+
 
 
 if __name__ == "__main__":

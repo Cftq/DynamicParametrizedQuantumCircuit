@@ -12,10 +12,15 @@ always independent of saved VQE/QFIM results. Each stage has its own file:
     python src/unitary_pqc/unitary_pqc_overparam_hessian.py --h-param 0.1
 
 Unlike the former default, training now requires explicit --stage vqe/all.
+Training uses the shared VQE_EARLY_STOPPING_* settings in config_overparam.py;
+For every h, the defaults are a maximum of 10,000 updates (STEPS) with early
+stopping enabled; per-trial stopping metadata is saved.
 With --device auto (the default), VQE uses the available GPU and QFIM/HS
 and Hessian run on CPU. Windows uses the same configured WSL environment
 as DPQC. Explicit --device cpu/gpu applies to every selected stage.
 Each layer has four Cartan blocks and 60 angles, with no feed-forward.
+VQE starts and random-point QFIM/HS/Hessian use the same saved trial/layer
+parameter bank as reset-DPQC. Increasing depth preserves each trial's prefix.
 Results use figs/unitary_pqc/u3_cartan/h_<h>/, separate from legacy results.
 Historical numerical functions and result reads are available through lazy
 delegates. Custom scripts that assign shared state should import the common
@@ -35,8 +40,8 @@ if str(_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(_MODULE_DIR))
 
 import unitary_pqc_overparam_cli as _cli
-import dpqc_backend
-import dpqc_wsl
+from common.runtime import dpqc_backend
+from common.runtime import dpqc_wsl
 
 _parse_cli_args = _cli.parse_compute_args
 _positive_int = _cli._positive_int
@@ -59,6 +64,10 @@ def _launch_stage_subprocess(stage, args) -> int:
         "--h-param", str(args.h_param),
         "--device", dpqc_backend.resolve_stage_device(args.device, stage),
     ]
+    if args.parameter_seed is not None:
+        command.extend(("--parameter-seed", str(args.parameter_seed)))
+    if args.parameter_bank_dir is not None:
+        command.extend(("--parameter-bank-dir", str(args.parameter_bank_dir)))
     if stage == "vqe":
         command.extend(("--vqe-batch-size", str(args.vqe_batch_size)))
     else:
@@ -94,6 +103,7 @@ def main(argv=None) -> int:
 
 def run_unitary_pqc_overparam(
     *, h_param=None, vqe_batch_size=None, analysis_batch_size=None,
+    parameter_seed=None, parameter_bank_dir=None,
 ) -> dict:
     """Legacy in-process CPU API: train, then run all numerical analyses.
 
@@ -107,12 +117,15 @@ def run_unitary_pqc_overparam(
     cli.load_stage_common("vqe", "cpu")
     _stage_module("vqe").run_unitary_pqc_vqe_stage(
         h_param=h_param, vqe_batch_size=vqe_batch_size, device="cpu",
+        parameter_seed=parameter_seed, parameter_bank_dir=parameter_bank_dir,
     )
     qfim_result = _stage_module("qfim").run_unitary_pqc_qfim_stage(
         h_param=h_param, analysis_batch_size=analysis_batch_size, device="cpu",
+        parameter_seed=parameter_seed, parameter_bank_dir=parameter_bank_dir,
     )
     _stage_module("hessian").run_unitary_pqc_hessian_stage(
         h_param=h_param, analysis_batch_size=analysis_batch_size, device="cpu",
+        parameter_seed=parameter_seed, parameter_bank_dir=parameter_bank_dir,
     )
     result = _stage_module("common").collect_unitary_pqc_result()
     result["analysis_batch_size"] = qfim_result["analysis_batch_size"]

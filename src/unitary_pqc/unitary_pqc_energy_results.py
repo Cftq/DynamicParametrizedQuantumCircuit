@@ -2,10 +2,9 @@
 # coding: utf-8
 """Read saved U3-Cartan VQE energies without a quantum runtime.
 
-Only metadata and energy histories are loaded. In the current saver, each
-energy sample precedes an optimizer update, so the last stored sample is
-not necessarily the energy at the final saved parameter vector. This
-module never evaluates parameter vectors or substitutes a minimum energy.
+Only saved energies and metadata are loaded. New archives supply separately
+evaluated final-state energies; legacy archives use their last energy sample.
+This module never evaluates parameter vectors or substitutes a minimum energy.
 """
 
 from __future__ import annotations
@@ -55,7 +54,7 @@ def load_unitary_final_energies(
     *,
     expected_h_param: float,
 ) -> tuple[dict[int, np.ndarray], float, dict[str, object]]:
-    """Return each run's last stored energy, saved ground energy, and provenance.
+    """Return each run's final energy, saved ground energy, and provenance.
 
     The archive must belong to the 60-parameter-per-layer U3-Cartan model
     at ``expected_h_param``. Histories with ``steps`` samples (the current
@@ -127,6 +126,10 @@ def load_unitary_final_energies(
 
         final_energies = {}
         history_length = None
+        final_fields = [f"L{int(layer)}_final_energies" in archive for layer in layers]
+        if any(final_fields) and not all(final_fields):
+            raise ValueError("VQE final-energy arrays must be present for all layers or none.")
+        has_final_energies = all(final_fields)
         for raw_layer in layers:
             layer = int(raw_layer)
             key = f"L{layer}_energy_traces"
@@ -146,14 +149,22 @@ def load_unitary_final_energies(
             if history_length is not None and values.shape[1] != history_length:
                 raise ValueError("VQE energy history lengths must match across layers.")
             history_length = values.shape[1]
-            final_values = np.array(values[:, -1], dtype=np.float64, copy=True)
+            final_values = np.asarray(
+                archive[f"L{layer}_final_energies"] if has_final_energies else values[:, -1]
+            )
+            if final_values.shape != (runs,) or final_values.dtype.kind not in "iuf":
+                raise ValueError(f"VQE L{layer} final energies must be a real vector with {runs} runs.")
+            final_values = np.array(final_values, dtype=np.float64, copy=True)
             if not np.all(np.isfinite(final_values)):
                 raise ValueError(f"VQE {key} final energy samples must be finite.")
             final_energies[layer] = final_values
 
     return final_energies, saved_ground, {
         "source_archive": str(archive_path.resolve()),
-        "source_energy_definition": "last saved energy-trace sample per run",
+        "source_energy_definition": (
+            "saved energy at final parameter vector per run" if has_final_energies
+            else "last saved energy-trace sample per run"
+        ),
         "optimizer_steps": steps,
         "num_stored_energy_samples": history_length,
         "ansatz": ANSATZ_NAME,

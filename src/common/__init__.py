@@ -1,1 +1,1 @@
-"""Shared modules for DPQC and Unitary-PQC workflows."""
+"""Shared configuration, numerics, analysis and runtime support for both PQCs."""

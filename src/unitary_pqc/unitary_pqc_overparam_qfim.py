@@ -24,6 +24,8 @@ def main(argv=None) -> int:
         analysis_batch_size=args.analysis_batch_size,
         include_optimization_path=not args.random_only,
         device=args.device,
+        parameter_seed=args.parameter_seed,
+        parameter_bank_dir=args.parameter_bank_dir,
     )
     print(f"Saved QFIM numerical results to: {result['qfim_results_dir']}")
     return 0
@@ -35,6 +37,8 @@ def run_unitary_pqc_qfim_stage(
     analysis_batch_size: Optional[int] = None,
     include_optimization_path: bool = True,
     device: Optional[str] = None,
+    parameter_seed=None,
+    parameter_bank_dir=None,
 ) -> dict:
     """Compute QFIM/HS, reusing saved training samples only for the path."""
     if __package__:
@@ -46,7 +50,10 @@ def run_unitary_pqc_qfim_stage(
     effective_analysis_batch_size = _common._resolve_analysis_batch_size(
         analysis_batch_size
     )
-    _common.configure_unitary_pqc_overparam(h_value=h_param)
+    _common.configure_unitary_pqc_overparam(
+        h_value=h_param, parameter_seed=parameter_seed,
+        parameter_bank_dir=parameter_bank_dir,
+    )
     vqe_input_path = None
     if include_optimization_path:
         # Validate the archive before any potentially expensive matrix work.
@@ -603,7 +610,7 @@ def run_random_qfim_analysis(
     # Random sampling knobs
     # ------------------------------
     _common.NUM_QFIM_SAMPLES = _common.cfg.NUM_QFIM_SAMPLES
-    _common.QFIM_SAMPLE_SEED_BASE = _common.cfg.UNITARY_PQC_QFIM_SAMPLE_SEED_BASE
+    _common.QFIM_SAMPLE_SEED_BASE = _common.get_parameter_bank().seed
 
     # ------------------------------
     # Pure QFIM compute cutoff (kept)
@@ -678,15 +685,9 @@ def run_random_qfim_analysis(
     for L in _common.tqdm(_common.qfim_layer_list, desc="Layers (QFIM)", unit="layer"):
         num_params = _common.num_params_per_layer * L
 
-        key_L = _common.jax.random.PRNGKey(_common.QFIM_SAMPLE_SEED_BASE + int(L))
-        thetas_L = _common.jax.random.uniform(
-            key_L,
-            shape=(_common.NUM_QFIM_SAMPLES, num_params),
-            minval=-_common.jnp.pi,
-            maxval=_common.jnp.pi,
-            dtype=_common.REAL_DTYPE,
+        _common.qfim_random_thetas_by_layer[L] = _common.get_parameter_bank().get(
+            L, _common.NUM_QFIM_SAMPLES,
         )
-        _common.qfim_random_thetas_by_layer[L] = _common.np.asarray(_common.jax.device_get(thetas_L), dtype=_common.NP_REAL_DTYPE)
 
         # --------------------------
         # Reduced QFIM (keep 0..3)
@@ -879,6 +880,7 @@ def run_random_qfim_analysis(
 
     _common.save_npz_result(
         _common.os.path.join(_common.qfim_results_dir, "qfim_random_points.npz"),
+        **_common.parameter_metadata(_common.NUM_QFIM_SAMPLES),
         h_param=_common.np.asarray(_common.h_param, dtype=_common.NP_REAL_DTYPE),
         num_qfim_samples=_common.np.asarray(_common.NUM_QFIM_SAMPLES, dtype=_common.NP_INT_DTYPE),
         qfim_sample_seed_base=_common.np.asarray(_common.QFIM_SAMPLE_SEED_BASE, dtype=_common.NP_INT_DTYPE),
@@ -945,6 +947,7 @@ def run_random_qfim_analysis(
 
     _common.save_npz_result(
         _common.os.path.join(_common.hs_results_dir, "hs_random_points_reduced_0123.npz"),
+        **_common.parameter_metadata(_common.NUM_QFIM_SAMPLES),
         h_param=_common.np.asarray(_common.h_param, dtype=_common.NP_REAL_DTYPE),
         num_hs_samples=_common.np.asarray(_common.NUM_QFIM_SAMPLES, dtype=_common.NP_INT_DTYPE),
         hs_sample_seed_base=_common.np.asarray(_common.QFIM_SAMPLE_SEED_BASE, dtype=_common.NP_INT_DTYPE),
@@ -978,6 +981,7 @@ def run_random_qfim_analysis(
 
     _common.save_npz_result(
         _common.os.path.join(_common.hs_results_dir, "hs_random_points_pure_full.npz"),
+        **_common.parameter_metadata(_common.NUM_QFIM_SAMPLES),
         h_param=_common.np.asarray(_common.h_param, dtype=_common.NP_REAL_DTYPE),
         num_hs_samples=_common.np.asarray(_common.NUM_QFIM_SAMPLES, dtype=_common.NP_INT_DTYPE),
         hs_sample_seed_base=_common.np.asarray(_common.QFIM_SAMPLE_SEED_BASE, dtype=_common.NP_INT_DTYPE),

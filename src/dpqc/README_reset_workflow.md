@@ -1,8 +1,59 @@
 # Reset-DPQCの学習・解析・描画
 
+## step 数と層数に対する平均損失のヒートマップ
+
+保存済みVQE履歴から、横軸を最適化step数、縦軸を層数としたヒートマップを作成します。
+各層・各stepで全試行のエネルギー `E` の算術平均を色で示します。併せて、
+試行ごとに `abs(E - E0)` を計算してから算術平均した絶対エネルギー誤差の図も保存します。
+誤差の色は対数スケールです。横軸はstep 0から最後の保存stepまでの線形スケールで、
+保存済みの全stepを使用します。
+早期停止した試行は既存履歴の停止時点の値を保持して集計します。
+
+```powershell
+python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --loss-heatmap-only
+```
+
+入力は保存済みVQE履歴とresetモデル情報です。QFIM・Hessianの保存結果や量子計算ランタイムは不要で、
+学習・解析を再実行しません。他の専用描画モードとは同時指定できません。
+通常の可視化コマンドでも同じヒートマップを追加出力します。
+保存先は `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/` です。
+
+- `mean_energy_history_heatmap.png`：エネルギー損失の試行平均。
+- `mean_energy_error_history_heatmap.png`：絶対エネルギー誤差の試行平均。
+- `vqe_loss_heatmap_statistics.npz`：描画に用いた平均値とstep・層の情報。
+
+## VQE の早期停止
+
+`config_overparam.py` の `STEPS` は最大更新回数です。Reset-DPQC と Unitary-PQC は同じ停止条件を使います。既定の区間幅は K = 200 で、t = K, 2K, ... の時点で次の2条件を判定します。
+
+- 相対的な損失変化：`abs(E_t - E_(t-K)) / max(1, abs(E_t)) < 1e-7`。
+- 直近K stepの平均勾配ノルム：`mean(||grad E_s||_2, s=t-K+1..t) < 1e-4`。
+
+両条件を同時に3回連続で満たし、最低 2,000 step 実行済みの場合に試行を停止します。勾配は各更新後の状態で評価したL2ノルムを平均し、時点 t-K の勾配を除き、時点 t の勾配を含めます。閾値と等しい場合は条件を満たしません。どちらかが条件を外れると連続回数をリセットし、計算中にNaN/Infが出た試行は収束と判定しません。この判定は損失の停滞を調べるもので、基底エネルギーへの到達を保証するものではありません。
+
+設定項目は `VQE_EARLY_STOPPING_ENABLED`、`MIN_STEPS`、`WINDOW`、`PATIENCE`、`RTOL`、`GRADIENT_TOLERANCE`（すべて `VQE_EARLY_STOPPING_` 接頭辞付き）です。`WINDOW` が K、`RTOL = 1e-7` が相対変化の閾値、`GRADIENT_TOLERANCE = 1e-4` が平均勾配ノルムの閾値です。`ENABLED = False` で常に `STEPS` 回実行します。成功率の `TOLERANCE` は停止判定とは独立です。
+
+`VQE_BATCH_SIZE`（`--vqe-batch-size`）は同時に計算する試行数の上限です。早期停止が有効な場合も、バッチ内の試行を `vmap` で並列に計算します。既定では200 stepごとに各試行の停止条件を個別に判定し、停止した試行をバッチから除きます。次の区間では継続中の試行だけを計算するため、停止した試行のエネルギー・勾配の反復計算は終了します。各試行の最適化状態と停止判定は独立して保持します。途中で別の試行を補充せず、そのバッチの全試行が終了してから次のバッチを開始します。
+
+起動時に `VQE execution: parallel_active_trials`、進捗に `Run batches` と表示します。早期停止を無効にした場合は `vectorized_fixed_steps` と表示し、バッチ内の全試行を最大回数まで並列に計算します。早期停止が有効な場合は判定時のデバイスとの同期や、継続試行数が変わる際のJAXコンパイルが必要になるため、時間短縮の程度は停止率・層数・デバイスに依存します。
+
+既存の履歴・QFIM 用サンプル配列の形状を維持し、残りの区間には停止時点の値とパラメータを保持します。NPZ の `L{L}_stop_steps`、`L{L}_stopped_early` に各試行の停止情報を保存し、`early_stopping_*` に判定設定、`vqe_execution_mode` に実行方式を保存します。可視化は停止後の保持を注記し、停止 step の集計も出力します。停止情報のない既存データも引き続き読み込めます。変更は次回起動する計算から適用され、実行中のプロセスは起動時の処理を続けます。
+
+新しい結果には `early_stopping_method = "endpoint_relative_change_mean_gradient_v2"` を記録します。旧判定方式の結果や停止情報のない既存データも引き続き可視化できます。
+
+`VQE_BATCH_SIZE` の既定値は100です。`--vqe-batch-size` を省略すると最大100試行を並列に実行します。総試行数が100未満の場合は実際の試行数が上限になり、明示的な `--vqe-batch-size` で変更できます。
+
+## 実行方法
+
+ランダム点のQFIM・HessianとVQE初期値は、試行ID・層ごとの共通パラメータを使います。
+同じ層数・試行IDでは、Unitary-PQC も同一の初期値・評価点を使います。
+層数を増やした場合も既存層の初期パラメータを共有し、各深さで全パラメータを最適化します。
+`--parameter-seed 42` でシードを指定できます。
+[保存先・生成規則・検証方法](../common/docs/README_shared_parameters.md)を参照してください。
+
 プロジェクトのルートから実行してください。学習済みデータがある場合、学習を再実行する必要はありません。
 
-計算プログラムは`--device auto/cpu/gpu`に対応しています。このPCでは既定の`auto`で学習はRTX 3080、QFIM・HessianはCPUを使用します。学習する例は`python src/dpqc/DPQC_overparam_reset_compute.py --stage vqe --h-param 0.1`です。解析だけなら`--stage vqe`を省略します。`--stage all`も学習GPU・解析CPUの順で実行し、`--device cpu/gpu`の明示指定は選択した全工程に適用します。[GPU実行・環境設定・速度比較](README_gpu.md)も参照してください。
+計算プログラムは`--device auto/cpu/gpu`に対応しています。このPCでは既定の`auto`で学習はRTX 3080、QFIM・HessianはCPUを使用します。学習する例は`python src/dpqc/DPQC_overparam_reset_compute.py --stage vqe --h-param 0.1`です。解析だけなら`--stage vqe`を省略します。`--stage all`も学習GPU・解析CPUの順で実行し、`--device cpu/gpu`の明示指定は選択した全工程に適用します。[GPU実行・環境設定](README_gpu.md)も参照してください。
 
 | ファイル | 実行する処理 |
 | --- | --- |
@@ -11,6 +62,7 @@
 | `DPQC_overparam_reset_hessian.py` | ランダムなパラメータ点におけるHessian計算 |
 | `DPQC_overparam_reset_compute.py` | QFIMとHessianの計算を別プロセスで順に実行 |
 | `DPQC_overparam_reset_visualize.py` | 保存済みデータから図を描画 |
+| `dpqc_reset_visualize_runtime.py` | reset専用の描画処理。可視化の入口から自動的に呼び出されます |
 | `dpqc_reset_model.py` | 共通の回路・パラメータ定義・保存先・モデル情報 |
 
 学習が必要な場合だけ実行します。
@@ -38,6 +90,30 @@ python src/dpqc/DPQC_overparam_reset_compute.py --h-param 0.1
 python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1
 ```
 
+描画処理はreset専用の `dpqc_reset_visualize_runtime.py` を使用します。
+通常描画は保存済みHessianがあれば読み込み、量子計算を再実行しません。
+
+通常描画では、現在のVQE履歴と一致しない最適化経路のQFIM・Hessianを
+警告付きでスキップし、エネルギー・ランダム点の図を保存して終了します。
+スキップした経路図は更新されません。経路データの読み込み自体を省略する場合は、
+次の指定を使います。
+
+```powershell
+python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --skip-optimization-path-rank
+```
+
+この指定は経路解析を更新しません。経路図を描く際は、現在のVQE履歴に対応する
+経路解析結果が必要です。`--optimization-path-rank-only` は、
+対応しない古い経路解析をエラーにします。
+
+通常描画には、保存済みの最適化パスにおけるQFIM・Hessian rankを層数に対して示す図も含みます。この図だけを再生成する場合は次を使います。保存済みの全試行・全層・6時点を使用し、量子計算や最適化は実行しません。
+
+```powershell
+python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --optimization-path-rank-only
+```
+
+QFIMは`figures/qfim/rank/optimization_path/`、Hessianは`figures/hessian/optimization_path/`へ、時点別の平均・SEMと、保存時点をまとめた平均・SEM・最小・最大の2枚ずつを保存します。同名のNPZも出力します。両rankの閾値は`1e-12`です。専用モードは必要な入力が欠けている場合に停止します。通常描画の追加rank処理はファイル欠落とVQE履歴のSHA256不一致を警告付きでスキップし、未完了・その他の不一致データはエラーにします。[入力データ・追加計算・保存先の詳細](../common/docs/README_optimization_path_rank.md)を参照してください。
+
 Hessianの保存データだけを描画する場合は次を使います。
 
 ```powershell
@@ -56,11 +132,87 @@ python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --hessian-only -
 
 修正版の保存先は `figs/dpqc_reset/u3_cartan/h_0.1/numerical_results/` の `energy`、`qfim`、`hessian` です。学習、QFIM、Hessian、可視化はすべてこのモデル専用の保存先を使用します。旧回路の `12 * L` パラメータの結果とは互換性がないため、旧保存先 `figs/dpqc_reset/h_0.1/` はそのまま保持します。旧結果の退避や削除は不要です。
 
+現在のU3-Cartan resetモデルの図は、`figs/dpqc_reset/u3_cartan/h_<h>/figures/` にまとめます。通常描画と、`--gap-normalized-only`・`--hessian-only`・QFIM専用描画の既定保存先は共通です。
+
+| 図の種類 | `h_<h>/` からの相対保存先 |
+| --- | --- |
+| エネルギー履歴・誤差・成功確率 | `figures/energy/` |
+| Hessianの統計・固有値分布 | `figures/hessian/` |
+| Hessianスペクトルの対数分散・最小絶対固有値・平均分布とSD帯・全サンプル集計分布 | `figures/hessian/spectrum/` |
+| HS | `figures/hs/`（配置の予約先。現在のresetワークフローにHS計算・描画処理はありません） |
+| QFIMの統計・固有値分布 | `figures/qfim/` |
+| QFIMの平均log-determinant | `figures/qfim/logdet/` |
+| QFIMスペクトルの対数分散・最小正固有値・平均分布・全サンプル集計分布 | `figures/qfim/spectrum/` |
+| 最適化パスのQFIM rank | `figures/qfim/rank/optimization_path/` |
+| 最適化パスのHessian rank | `figures/hessian/optimization_path/` |
+
+Hessianの集計値 `hessian_statistics_random_points.npz` は `figures/hessian/` に保存します。入力となる学習・QFIM・Hessianの保存済み数値データは、引き続き `numerical_results/` 以下を使用します。`--hessian-figures-dir` や `--qfim-spectrum-figures-dir` を指定した場合は、その指定先に図を保存します。
+
+QFIMスペクトルの `qfim_log10_histogram_random_points_<keep>.pdf` は、全試行・表示層に共通の等幅 `log10(lambda)` ビンで、試行ごとに `P_l,r(x_j) = n_l,r,j / (n_l,r * Δx)` を計算し、`P̄_l(x_j) = (1/R) Σ_r P_l,r(x_j)` の曲線だけを表示します。SD帯は表示せず、SDの集計値はNPZに保存します。横軸は `x = log10(lambda)`、縦軸は平均確率密度 `P̄_l(x)` で、ピーク値では割りません。各試行の密度と平均密度の面積は1です。`R` は保存データの試行数（既定100）を用い、固有値数が異なる試行も等しい重みで平均します。共通の閾値は `lambda > QFIM_EFFECTIVE_RANK_THRESHOLD`（既定 `1e-12`）です。閾値を超える固有値がない試行では分母が0となるため、その層の平均密度とSDは未定義（NaN）とし、図の凡例にも明示します。ビンは半開区間で、最後の境界を最大値より大きく取ります。
+
+追加の `qfim_log10_histogram_pooled_random_points_<keep>.pdf` は層ごとに全保存試行の固有値を集計した分布です。各固有値を等しく数え、密度を層ごとの最大値で割り、SD帯は付けません。集計値も `qfim_spectrum_random_points_<keep>.npz` に保存します。NPZの `histogram_density` が平均確率密度、`L<l>_histogram_density` が試行ごとの確率密度です。互換用の `histogram_normalized` はピーク規格化値を保持しますが、平均密度図には使いません。`--qfim-spectrum-only` で再学習・QFIM再計算なしに両図を作成でき、`--qfim-spectrum-layers 1,4,8` で両図の表示層を、`--qfim-spectrum-bins 50` で共通ビン数を指定できます。
+
+同じ `h_<h>/` の直下にあった `energy_figures/`・`hessian_figures/`・`qfim_figures/` は旧配置です。現在のresetモデルの描画では、上記の `figures/` 以下を使用します。
+
 モデルIDは `dpqc_reset_u3_cartan_fixed_rx_pi`、モデル情報のschemaは3です。以前の版で出ていた `schema_version: 2 != 3` は、新旧モデルが同じ保存先を使用したことによる不一致でした。修正版では上記の別ディレクトリに新しく計算し、可視化も同じ場所を参照します。schemaの数字だけを書き換えて旧データを流用することはできません。
 
 QFIMの層数・サンプル数・乱数シードは `src/common/config_overparam.py` を参照します。Hessianも同じ設定を既定値とし、専用ファイルでは `--layers`、`--num-samples`、`--seed-base` で変更できます。
 
 従来の `--stage vqe`、`--stage qfim`、`--stage hessian` も利用できます。学習から全工程を実行する場合だけ `--stage all` を明示してください。既存の学習データに対応する `reset_model_metadata.json` が失われている場合は、そのモデル情報を復元してください。解析処理が学習を自動実行して作り直すことはありません。
+
+## Hessianスペクトル
+
+通常描画とHessian描画では、QFIMと同じ形式のスペクトル図も保存します。
+保存済みHessianからこの図だけを生成する場合は、次を実行してください。
+
+```powershell
+python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --hessian-spectrum-only
+```
+
+入力は `numerical_results/hessian/hessian_random_points.npz` です。
+保存行列を対角化して固有値を求めるため、VQE・QFIM・Hessianの再計算や量子ランタイムは不要です。
+出力先は `figs/dpqc_reset/u3_cartan/h_<h>/figures/hessian/spectrum/` です。
+
+- `hessian_log_variance_random_points.pdf`: 各サンプル内の `ln(abs(lambda))` の分散。
+- `hessian_min_abs_random_points.pdf`: 各サンプルの閾値を超える最小絶対固有値。縦軸は対数。
+- `hessian_log10_histogram_random_points.pdf`: 層ごとにサンプル密度の平均とSD帯を重ねた図。
+- `hessian_log10_histogram_pooled_random_points.pdf`: 層ごとに全サンプルの固有値をまとめた分布。
+- `hessian_spectrum_random_points.npz`: サンプル別統計量、共通ビン、密度、集計値、入力情報。
+
+Hessianは負の固有値を持つため、これらの図では絶対値を使用します。
+対象は `abs(lambda) > threshold` で、`--hessian-rank-threshold` で閾値を指定できます
+（既定値は `QFIM_EFFECTIVE_RANK_THRESHOLD`）。閾値と等しい値は除外します。
+分散は自然対数と `ddof=0` を使い、最初の2図はサンプル間の平均±SEM・最小・最大を示します。
+有効な固有値がないサンプルは未定義として集計から除外します。
+ヒストグラムは共通の `log10(abs(lambda))` ビンを使います。平均分布は各サンプルを面積1に
+規格化してから等しい重みで平均し、平均とSDを層ごとの平均密度のピークで割ります。
+全サンプル集計分布は各固有値を等しく数え、独自のピークで規格化し、SD帯は付けません。
+既存の符号付き固有値順の図は `figures/hessian/hessian_eigs/signed/` に保存します。
+
+`--hessian-spectrum-layers 1,4,8` はヒストグラムの表示層だけを選び、
+`--hessian-spectrum-bins 50` は共通ビン数を指定します。
+`--hessian-layers 1,4,8` は読み込む層自体を制限します。
+`--hessian-results-dir` で入力ディレクトリを、`--hessian-figures-dir` でHessian図の
+親ディレクトリを変更でき、スペクトル図はその下の `spectrum/` に保存します。
+`--hessian-spectrum-only` は他の描画モードと同時指定できません。
+
+## エネルギー誤差の閾値に達するまでの step 数
+
+保存済み VQE 履歴から、各 step までに一度でも `abs(E - E0) <= delta` を満たした試行の割合を描画します。`E0` は保存された基底エネルギーです。横軸は最適化 step、縦軸は全試行に対する累積到達割合（0〜1）、色は層数です。既定の閾値は `1e-2`, `1e-4`, `1e-6` で、閾値ごとに別の PDF を保存します。通常の可視化にも含まれます。
+
+```python
+!python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --convergence-only
+```
+
+閾値を変更する場合は、オプションを繰り返し指定します。
+
+```python
+!python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --convergence-only --convergence-tolerance 1e-3 --convergence-tolerance 1e-5
+```
+
+出力先は `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/` で、今回の累積割合の図は `convergence_attainment_cdf_delta_*.pdf` です。同時に到達 step の中央値と未到達割合の図も保存します。各試行の初回到達 step と累積割合は `numerical_results/energy/vqe_convergence_time_statistics.npz` に保存されます。
+
+初期状態は step 0 です。一度到達した後に誤差が増えても到達済みとして数え、未到達や未到達のまま早期停止した試行も分母に含めます。停止後の補完値は初回到達の判定から除外します。この閾値は図の集計用で、最適化の早期停止条件は変更しません。描画だけなので、VQE の再実行や QFIM・Hessian の保存結果は不要です。
 
 ## ギャップで規格化した最適化性能
 
@@ -82,15 +234,33 @@ python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --gap-normalized
 
 出力先は `figs/dpqc_reset/u3_cartan/h_<h>/` の下です。
 
-- `energy_figures/final_gap_normalized_energy_error.pdf`
-- `energy_figures/success_probability_multiple_tolerances_gap_normalized.pdf`
-- `energy_figures/gap_normalized_success_probability.pdf`
+- `figures/energy/final_gap_normalized_energy_error.pdf`
+- `figures/energy/success_probability_multiple_tolerances_gap_normalized.pdf`
+- `figures/energy/gap_normalized_success_probability.pdf`
 - `numerical_results/energy/gap_normalized_energy_statistics.npz`
 
 成功率の2つのPDFは同じ内容で、従来のファイル名も維持しています。平均・SEM・最小最大・中央値は数値ファイルに保存します。
 通常の可視化コマンドにもこれらの出力を追加しています。
 規格化前の誤差に基づく `success_probability_multiple_tolerances.pdf` は `delta = 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10` の8閾値を使い、従来どおり `<= delta` で成功を判定します。
 `--gap-normalized-only` は `--hessian-only` や `--with-hessian` と同時には指定できません。
+
+## 最適化中の最小保存エネルギー
+
+通常の可視化では、既存の最終値の図に加えて
+`figures/energy/best_energy_error_beeswarm_logscale.pdf` を出力します。
+各試行の全保存エネルギー（初期値を含む）の最小値を取り、`abs(min_t E(t) - E0)` を表示します。
+100試行をまとめた最小値ではなく、試行ごとに1点です。
+対数表示だけに下限 `1e-12` を適用します。既存の成功率は最終値の定義を保ちます。
+同じフォルダの `best_energy_error_statistics.npz` に下限適用前の最小エネルギー・誤差・最小値のステップ（0始まり、同値なら最初）を保存します。
+
+保存済みのVQE履歴だけから、この図を再生成できます。JAXや再最適化は不要です。
+
+```powershell
+python src/common/analysis/energy/best_energy.py --family dpqc_reset --h-param 0.1 0.5 0.9
+```
+
+引数なしならReset DPQCの3つのhを処理します。
+Resetの既存履歴は初期点と全更新後の値を含むため、5000更新では `t=0,...,5000` が対象です。
 
 ## ランダム点QFIMの平均log-determinant
 

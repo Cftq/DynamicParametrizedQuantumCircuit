@@ -9,7 +9,19 @@
 H_PARAM = 0.10
 # R: number of independent VQE optimization trials for every layer.
 NUM_RUNS = 100
-STEPS = 5000
+STEPS = 10000
+# The same maximum update budget and early-stopping settings apply to every h
+# in both VQE pipelines, including h = 0.1 and 0.5. Trials stop after sustained
+# small relative endpoint changes and mean gradient norms.
+VQE_EARLY_STOPPING_ENABLED = True
+VQE_EARLY_STOPPING_MIN_STEPS = 2000
+VQE_EARLY_STOPPING_WINDOW = 200
+VQE_EARLY_STOPPING_PATIENCE = 3
+# At t = K, 2K, ... (K = WINDOW), require both strict inequalities:
+# abs(E_t - E_(t-K)) / max(1, abs(E_t)) < RTOL
+# mean(||grad E_s||_2, s=t-K+1..t) < GRADIENT_TOLERANCE
+VQE_EARLY_STOPPING_RTOL = 1e-7
+VQE_EARLY_STOPPING_GRADIENT_TOLERANCE = 1e-4
 SAMPLE_EVERY = 1000
 # Parameter update used by the DPQC and reset-DPQC VQE pipelines.
 # Supported values are:
@@ -18,11 +30,23 @@ SAMPLE_EVERY = 1000
 DPQC_VQE_OPTIMIZER = "adam"
 LEARNING_RATE = 1e-3
 TOLERANCE = 1e-2
+# At each depth and trial ID, both Cartan circuits start VQE and evaluate
+# random-point QFIM/HS/Hessian at exactly the same parameter vector.
+# Existing layer blocks are also reused when extending the circuit depth.
+# One stream per (PARAMETER_SEED, trial ID, layer), persisted in
+# figs/shared_parameters/u3_cartan/seed_<seed>/. CLI: --parameter-seed.
+PARAMETER_SEED = 0
+# Legacy seeds remain for compatibility; Cartan stages use PARAMETER_SEED.
 VQE_SEED_BASE = 0
-# Independent VQE trials are compiled and evaluated in fixed-size batches.
-# Five keeps the density-matrix/autodiff working set modest while removing the
-# per-trial Python dispatch from the optimization hot path.
-VQE_BATCH_SIZE = 20
+# Maximum number of parallel VQE trials per batch. With early stopping enabled,
+# active trials run together with vmap until each stopping check; stopped trials
+# are removed before the next interval. Each trial keeps its own optimizer state
+# and stopping decision. Without early stopping, the full batch runs for STEPS.
+VQE_BATCH_SIZE = 100
+# Exact VQE energy evaluator: "reduced4" (default) eliminates the reset centre
+# with a four-qubit Kraus channel; "full5" uses the five-qubit state.
+# This changes neither the circuit nor float64 precision. QFIM is unaffected.
+VQE_STATE_REPRESENTATION = "reduced4"
 
 # Energy-error thresholds used for the final-energy success probabilities.
 # Divide the decade from 1e-1 to 1e-2 into ten equal logarithmic intervals,
@@ -49,7 +73,7 @@ SUCCESS_PROBABILITY_FIGURE_THRESHOLDS = tuple(
 # ------------------------------------------------------------
 # Shared by all DPQC/reset and Unitary-PQC training and analysis stages.
 MAX_LAYER = 16
-DENSE_UNTIL_LAYER = 8
+DENSE_UNTIL_LAYER = 10
 SPARSE_STEP = 2
 
 # DPQC/reset VQE optimization
@@ -80,13 +104,14 @@ QFIM_SPARSE_STEP = SPARSE_STEP
 # ------------------------------------------------------------
 # QFIM numerical settings
 # ------------------------------------------------------------
+# Match VQE trial IDs and random QFIM/Hessian samples by default.
 NUM_QFIM_SAMPLES = NUM_RUNS
 QFIM_EFFECTIVE_RANK_THRESHOLD = 1e-12
 EIG_SUM_EPS = 1e-12
 QFIM_EIG_PLOT_EPS = 1e-16
 QFIM_SAMPLE_SEED_BASE = 0
 UNITARY_PQC_QFIM_SAMPLE_SEED_BASE = 123456
-PURE_QFIM_LAYER_THRESHOLD = 8
+PURE_QFIM_LAYER_THRESHOLD = 10
 RED_JVP_CHUNK = 16
 # Independent parameter points used by QFIM, HS, and Hessian analyses
 # are evaluated with a fixed-shape ``jit(vmap(...))`` runner.  Keep this

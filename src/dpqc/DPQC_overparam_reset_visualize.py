@@ -10,9 +10,24 @@ Run ``DPQC_overparam_reset_vqe.py`` once for training results and use
 ``DPQC_overparam_reset_compute.py`` for the independent QFIM/Hessian analyses,
 from the project directory that should contain the ``figs`` output tree.
 Existing training results can be reused; visualization never runs VQE.
-Normal visualization also writes ``energy_figures/energy_error_history_logstat.pdf``
+Figures are grouped under ``figures/energy``, ``figures/hessian``,
+``figures/hs`` (reserved), and ``figures/qfim``.
+The QFIM log10 histogram plots the arithmetic mean of unit-area trial
+densities on common bins, using all saved trials (default: 100), without
+dividing by the peak. An empty active trial makes its layer density undefined.
+Normal visualization also writes ``figures/energy/energy_error_history_logstat.pdf``
 with the same lognormal error center and shaded band as Unitary-PQC, using
 all saved VQE iterations and the shared DPQC plotting implementation.
+Early-stopped runs retain their terminal values on the common history grid;
+the history axes identify this policy. ``vqe_stopping_steps.pdf`` and its
+statistics archive report actual update counts and the number of early stops.
+Use ``--convergence-only`` to plot first-passage step statistics from saved
+VQE histories alone. Thresholds default to 1e-2, 1e-4, and 1e-6; repeat
+``--convergence-tolerance`` to select other absolute energy-error thresholds.
+Use ``--loss-heatmap-only`` for step-versus-layer heatmaps of the arithmetic
+mean energy and mean absolute energy error across trials. These heatmaps are
+saved as PNG and included in normal visualization; the saved-only mode needs no QFIM,
+Hessian, or quantum runtime.
 The shared visualizer renders ``success_probability_multiple_tolerances.pdf``
 at final energy-error tolerances 1e-3 through 1e-10 using saved energies.
 Gap-normalized errors use a beeswarm plot; normalized success rates at the
@@ -21,15 +36,48 @@ Use ``--qfim-logdet-only`` to render mean log det(I + kappa F) versus layers
 from saved random-point QFIM spectra, with no training, QFIM, or Hessian
 calculation. ``--qfim-logdet-kappa`` selects a positive kappa (default: 1).
 
+Use ``--qfim-spectrum-only`` for three diagnostics from saved random-point
+QFIM eigenvalues, without a quantum runtime: natural-log eigenvalue population
+variance per sample, minimum positive eigenvalue (log y-axis), and overlaid
+histograms of log10 eigenvalues. All use the existing strict cutoff
+``lambda > QFIM_EFFECTIVE_RANK_THRESHOLD``. The first two show mean/SEM and
+minimum/maximum across samples; samples with no active eigenvalues are NaN.
+Histograms use common bins and unit-area densities per sample. Lines show
+the equally weighted sample mean without peak normalization or SD shading.
+An empty active trial makes its layer density undefined; singleton SD is zero.
+Sample densities and SDs (ddof=1) are saved in the NPZ.
+A separate pooled histogram sums counts across all saved samples per layer,
+uses the same bins and its own peak normalization, and has no SD band.
+It is saved as ``qfim_log10_histogram_pooled_random_points_<keep>.pdf``.
+Use ``--qfim-spectrum-layers 2,7`` to
+select histogram depths (default: all saved layers) and ``--qfim-spectrum-bins``
+for the number of bins (default: 50). Outputs are in ``figures/qfim/spectrum``;
+normal visualization also includes these figures. The spectrum-only mode
+accepts ``--qfim-spectrum-results-dir`` for the directory containing the two
+QFIM archives and ``--qfim-spectrum-figures-dir`` for an output directory.
+Matching ``reset_model_metadata.json`` must be in the input directory or an
+ancestor directory; saved VQE and Hessian results are not required.
+
+Hessian spectra have the same four diagnostics under ``figures/hessian/spectrum``:
+natural-log magnitude variance, minimum active magnitude, and log10-magnitude
+histograms with sample mean/SD and pooled counts. Negative eigenvalues contribute
+through their absolute values, using ``abs(lambda) > hessian_rank_threshold``.
+Normal Hessian visualization includes these figures and their statistics NPZ.
+Use ``--hessian-spectrum-only`` to render them from saved Hessian matrices without
+VQE, QFIM, or Hessian recalculation. ``--hessian-spectrum-layers`` selects histogram
+depths, and ``--hessian-spectrum-bins`` sets the bin count (default: 50).
+``--hessian-results-dir`` overrides the input archive directory, and outputs go
+in ``spectrum/`` under ``--hessian-figures-dir`` when provided.
+
 Use ``--gap-normalized-only`` to render only the final gap-normalized energy
 error and success probability from saved energies, without QFIM or Hessian
 analysis. This mode does not require their archives.
 This entry point then renders the
 saved VQE, random-point QFIM, and random-point Hessian results below
 ``figs/dpqc_reset/u3_cartan/h_<h_param>`` without recomputing them. Hessian figures are
-saved under ``hessian_figures`` (override with ``--hessian-figures-dir``).
-QFIM-style Hessian statistics include rank, condition number, participation
-effective rank, absolute spectral sum, signed trace, Shannon entropy, matrix
+saved under ``figures/hessian`` (override with ``--hessian-figures-dir``).
+QFIM-style Hessian figures include rank, condition number,
+absolute spectral sum, signed trace, Shannon entropy, matrix
 absolute-entry sum, threshold-count overlays, and per-layer spectra. Scalar
 figures show the layerwise minimum, maximum, and mean with SEM. Explicit
 ``--hessian-only`` or ``--with-hessian`` requests compute fresh Hessian samples
@@ -46,30 +94,40 @@ Signed spectra use a symmetric log scale; absolute spectra use a log scale.
 These energy-Hessian figures have no QFIM retained-subsystem duplication.
 The sampled statistics and their definitions are also saved in
 ``hessian_statistics_random_points.npz`` under the figure directory.
-Saved matrices also produce four energy-width-normalized curvature figures:
-diagonal square sum D, total square sum S, curvature effective rank r_curv,
-and negative-curvature square fraction nu_minus. All four use the full signed
-spectrum without the Hessian rank threshold. Zero matrices give D=S=0 and
-undefined (NaN) r_curv/nu_minus.
-The shared QFIM figures include the participation effective rank
-``(sum(lambda[lambda > 1e-12]))**2 / sum(lambda[lambda > 1e-12]**2)``
-saved by the compute stage, plus Trace figures computed as
+Saved matrices also produce three energy-width-normalized curvature figures:
+diagonal square sum D, total square sum S, and negative-curvature square
+fraction nu_minus. These use the full signed spectrum without the Hessian
+rank threshold. Zero matrices give D=S=0 and undefined (NaN) nu_minus.
+Hessian participation and curvature effective ranks are saved as numerical
+statistics. The shared QFIM figures include Trace figures computed as
 ``sum(lambda[lambda >= 1e-12])`` and spectral Shannon entropy figures computed
 as ``-sum(p * log(p))`` in nats from those same saved eigenvalues.  Here the
 probabilities normalize the active spectrum ``lambda >= 1e-12``; a zero active
 trace gives entropy zero.  Threshold QFIM rank is computed directly from the
 saved spectra as ``count(lambda >= 1e-12)``.  For each retained subsystem, the
 random-parameter figures use the number of layers on the x-axis.  The
-effective-rank, threshold-rank, Trace, and Shannon-entropy figures show their
+threshold-rank, Trace, and Shannon-entropy figures show their
 means with SEM error bars together with explicit minimum and maximum curves.
-Optimization-path effective rank is neither computed nor rendered.  Random-
-point threshold rank is rendered only for the saved random parameter points.
+Optimization-path effective rank is neither computed nor rendered. Normal
+visualization additionally renders cached optimization-path QFIM and Hessian
+threshold ranks versus layers: separate saved-checkpoint curves and pooled
+mean/SEM/minimum/maximum. These use a fixed inclusive 1e-12 cutoff (absolute
+eigenvalues for the Hessian). The legacy skip-optimization-path-QFIM flag
+does not disable these saved-rank figures. Missing rank archives and caches
+from a different VQE history are skipped with a warning in normal mode;
+corrupt or incomplete data remain errors. Skipped path figures are not updated.
+Use ``--optimization-path-rank-only`` to render only these figures without
+training, QFIM/Hessian calculation, or a quantum runtime. This strict mode
+requires complete saved spectra for both metrics.
+Use ``--skip-optimization-path-rank`` to omit these cached path figures when
+only the current VQE and random-point results should be plotted. This does
+not recompute or reuse stale optimization-path spectra.
 
-The plotting implementation is shared with ``DPQC_overparam_visualize.py``.
+The plotting implementation lives in ``dpqc_reset_visualize_runtime.py``.
 It is launched in a separate Python process with the result family fixed to
-``dpqc_reset``.  Keeping the model selection here non-configurable prevents a
+``dpqc_reset``. Keeping the model selection here non-configurable prevents a
 reset visualization command from silently reading the original DPQC archive.
-The shared plotter also validates ``reset_model_metadata.json`` before it
+The reset plotter also validates ``reset_model_metadata.json`` before it
 loads the numerical results.  VQE figures are labeled with the optimizer saved
 in the numerical archive; legacy archives without that field are labeled Adam.
 
@@ -77,7 +135,10 @@ Examples::
 
     python src/dpqc/DPQC_overparam_reset_visualize.py
     python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1
+    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --loss-heatmap-only
     python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --gap-normalized-only
+    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --optimization-path-rank-only
+    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --qfim-spectrum-only --qfim-spectrum-layers 2,7
     python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --hessian-only
     python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --hessian-only --reuse-hessian-results
 
@@ -98,8 +159,8 @@ from typing import Sequence
 
 
 _MODULE_DIR = Path(__file__).resolve().parent
-_COMMON_DIR = _MODULE_DIR.parent / "common"
-_BASE_VISUALIZER = _MODULE_DIR / "DPQC_overparam_visualize.py"
+_SRC_DIR = _MODULE_DIR.parent
+_BASE_VISUALIZER = _MODULE_DIR / "dpqc_reset_visualize_runtime.py"
 _OUTPUT_FAMILY = "dpqc_reset"
 
 
@@ -168,24 +229,24 @@ def _comma_separated_ints(value: str) -> tuple[int, ...]:
 
 def _default_h_param() -> float:
     """Read the Hamiltonian default used by the reset compute program."""
-    common_dir = str(_COMMON_DIR)
-    if common_dir not in sys.path:
-        sys.path.insert(0, common_dir)
+    src_dir = str(_SRC_DIR)
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
 
-    import config_overparam as cfg
+    from common import config_overparam as cfg
 
     return float(cfg.H_PARAM)
 
 
 def _default_hessian_settings() -> tuple[int, int]:
     """Return the random-point sample count and seed used by reset QFIM."""
-    common_dir = str(_COMMON_DIR)
-    if common_dir not in sys.path:
-        sys.path.insert(0, common_dir)
+    src_dir = str(_SRC_DIR)
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
 
-    import config_overparam as cfg
+    from common import config_overparam as cfg
 
-    return int(cfg.NUM_QFIM_SAMPLES), int(cfg.QFIM_SAMPLE_SEED_BASE)
+    return int(cfg.NUM_QFIM_SAMPLES), int(cfg.PARAMETER_SEED)
 
 
 def _parse_cli_args(
@@ -196,7 +257,7 @@ def _parse_cli_args(
         description=(
             "Visualize saved fixed-Rx(pi) reset-DPQC VQE, random-point QFIM, "
             "and QFIM-style random-point Hessian statistics, spectra, and "
-            "four energy-width-normalized curvature diagnostics. "
+            "three energy-width-normalized curvature figures. "
             "Hessian results are reused by default."
         )
     )
@@ -218,11 +279,44 @@ def _parse_cli_args(
         metavar="DELTA",
         help=(
             "Positive absolute-energy tolerance used for first-passage "
-            "convergence figures. Repeat the option for multiple values "
-            "(default: 1.0)."
+            "convergence statistics. Repeat the option for multiple values "
+            "(default: 1e-2, 1e-4, 1e-6)."
         ),
     )
     visualization_mode = parser.add_mutually_exclusive_group()
+    visualization_mode.add_argument(
+        "--loss-heatmap-only", action="store_true",
+        help=(
+            "Render step-versus-layer heatmaps of mean energy and mean absolute "
+            "energy error from saved VQE histories only. No quantum runtime "
+            "or numerical recalculation is needed."
+        ),
+    )
+    visualization_mode.add_argument(
+        "--convergence-only", action="store_true",
+        help="Render first-passage figures from saved VQE histories only.",
+    )
+    visualization_mode.add_argument(
+        "--optimization-path-rank-only",
+        action="store_true",
+        help=(
+            "Render only cached optimization-path QFIM/Hessian ranks versus "
+            "layers. Both complete archives are required; no numerical "
+            "calculation or quantum runtime is used."
+        ),
+    )
+    parser.add_argument(
+        "--skip-optimization-path-rank", action="store_true",
+        help="Omit cached optimization-path rank figures; plot the other saved results.",
+    )
+    visualization_mode.add_argument(
+        "--qfim-spectrum-only",
+        action="store_true",
+        help=(
+            "Render log-eigenvalue variance, minimum positive eigenvalue, and "
+            "mean-density and pooled histograms using saved random-point QFIM spectra only."
+        ),
+    )
     visualization_mode.add_argument(
         "--qfim-logdet-only",
         action="store_true",
@@ -239,6 +333,14 @@ def _parse_cli_args(
             "Render only the gap-normalized final-energy error and success "
             "probability from saved VQE energies. No QFIM, Hessian, or "
             "training calculations are run."
+        ),
+    )
+    visualization_mode.add_argument(
+        "--hessian-spectrum-only",
+        action="store_true",
+        help=(
+            "Render absolute-eigenvalue spectrum diagnostics from saved Hessians "
+            "only; no VQE, QFIM, or Hessian recalculation is run."
         ),
     )
     visualization_mode.add_argument(
@@ -260,11 +362,49 @@ def _parse_cli_args(
         ),
     )
     parser.add_argument(
+        "--qfim-spectrum-layers",
+        type=_comma_separated_ints,
+        default=None,
+        metavar="l1,l2,...",
+        help="Unique positive saved layers for histogram overlays (default: all saved layers).",
+    )
+    parser.add_argument(
+        "--qfim-spectrum-bins",
+        type=_positive_int,
+        default=50,
+        help="Number of common log10-eigenvalue bins for trial-normalized densities (default: 50).",
+    )
+    parser.add_argument(
+        "--qfim-spectrum-results-dir",
+        type=Path,
+        default=None,
+        help="QFIM archive directory override for --qfim-spectrum-only.",
+    )
+    parser.add_argument(
+        "--qfim-spectrum-figures-dir",
+        type=Path,
+        default=None,
+        help="Spectrum output directory override for --qfim-spectrum-only.",
+    )
+    parser.add_argument(
         "--qfim-logdet-kappa",
         type=_positive_float,
         default=1.0,
         metavar="KAPPA",
         help="Positive kappa for the saved-QFIM log-determinant metric (default: 1).",
+    )
+    parser.add_argument(
+        "--hessian-spectrum-layers",
+        type=_comma_separated_ints,
+        default=None,
+        metavar="l1,l2,...",
+        help="Saved Hessian layers for histogram overlays (default: all loaded layers).",
+    )
+    parser.add_argument(
+        "--hessian-spectrum-bins",
+        type=_positive_int,
+        default=50,
+        help="Number of common log10-absolute-eigenvalue histogram bins (default: 50).",
     )
     parser.add_argument(
         "--reuse-hessian-results",
@@ -320,7 +460,7 @@ def _parse_cli_args(
         type=_nonnegative_int,
         default=default_hessian_seed,
         help=(
-            "Base PRNG seed; layer L uses seed base + L "
+            "Shared parameter-bank seed for fresh Hessian samples "
             f"(default: {default_hessian_seed})."
         ),
     )
@@ -333,16 +473,36 @@ def _parse_cli_args(
             "(default: 8)."
         ),
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.qfim_spectrum_only and (
+        args.qfim_spectrum_results_dir is not None
+        or args.qfim_spectrum_figures_dir is not None
+    ):
+        parser.error("QFIM spectrum directory overrides require --qfim-spectrum-only.")
+    if args.optimization_path_rank_only and args.skip_optimization_path_rank:
+        parser.error("--optimization-path-rank-only cannot be combined with --skip-optimization-path-rank.")
+    return args
 
 
 def _build_visualizer_command(
     h_param: float,
     convergence_tolerances: Sequence[float] | None = None,
     *,
+    loss_heatmap_only: bool = False,
+    convergence_only: bool = False,
     gap_normalized_only: bool = False,
+    optimization_path_rank_only: bool = False,
+    skip_optimization_path_rank: bool = False,
     qfim_logdet_only: bool = False,
     qfim_logdet_kappa: float = 1.0,
+    qfim_spectrum_only: bool = False,
+    qfim_spectrum_layers: Sequence[int] | None = None,
+    qfim_spectrum_bins: int = 50,
+    qfim_spectrum_results_dir: Path | None = None,
+    qfim_spectrum_figures_dir: Path | None = None,
+    hessian_spectrum_only: bool = False,
+    hessian_spectrum_layers: Sequence[int] | None = None,
+    hessian_spectrum_bins: int = 50,
     hessian_only: bool = False,
     with_hessian: bool = False,
     reuse_hessian_results: bool = False,
@@ -360,8 +520,31 @@ def _build_visualizer_command(
         raise ValueError("h_param must be finite.")
     if not _BASE_VISUALIZER.is_file():
         raise FileNotFoundError(
-            f"Base DPQC visualizer was not found: {_BASE_VISUALIZER}"
+            f"Reset-DPQC plotting runtime was not found: {_BASE_VISUALIZER}"
         )
+    if optimization_path_rank_only and skip_optimization_path_rank:
+        raise ValueError("Cannot request and skip optimization-path rank figures together.")
+    if loss_heatmap_only and (
+        convergence_only or optimization_path_rank_only or gap_normalized_only
+        or qfim_logdet_only or qfim_spectrum_only or hessian_spectrum_only
+        or hessian_only or with_hessian
+    ):
+        raise ValueError("loss_heatmap_only is mutually exclusive with other visualization modes.")
+    if convergence_only and (
+        optimization_path_rank_only or gap_normalized_only or qfim_logdet_only
+        or qfim_spectrum_only or hessian_spectrum_only or hessian_only or with_hessian
+    ):
+        raise ValueError("convergence_only is mutually exclusive with other visualization modes.")
+    if hessian_spectrum_only and (
+        optimization_path_rank_only or gap_normalized_only or qfim_logdet_only
+        or qfim_spectrum_only or hessian_only or with_hessian
+    ):
+        raise ValueError("hessian_spectrum_only is mutually exclusive with other visualization modes.")
+    if optimization_path_rank_only and (
+        gap_normalized_only or qfim_logdet_only or qfim_spectrum_only
+        or hessian_only or with_hessian
+    ):
+        raise ValueError("optimization_path_rank_only is mutually exclusive with other visualization modes.")
     if hessian_only and with_hessian:
         raise ValueError("hessian_only and with_hessian are mutually exclusive.")
     if gap_normalized_only and (hessian_only or with_hessian):
@@ -370,6 +553,12 @@ def _build_visualizer_command(
         )
     if qfim_logdet_only and (gap_normalized_only or hessian_only or with_hessian):
         raise ValueError("qfim_logdet_only is mutually exclusive with other visualization modes.")
+    if qfim_spectrum_only and (qfim_logdet_only or gap_normalized_only or hessian_only or with_hessian):
+        raise ValueError("qfim_spectrum_only is mutually exclusive with other visualization modes.")
+    if not qfim_spectrum_only and (
+        qfim_spectrum_results_dir is not None or qfim_spectrum_figures_dir is not None
+    ):
+        raise ValueError("QFIM spectrum directory overrides require qfim_spectrum_only.")
     qfim_logdet_kappa = float(qfim_logdet_kappa)
     if not math.isfinite(qfim_logdet_kappa) or qfim_logdet_kappa <= 0.0:
         raise ValueError("qfim_logdet_kappa must be finite and positive.")
@@ -384,7 +573,16 @@ def _build_visualizer_command(
         "--skip-qfim-eigs-by-index-layers",
         "--qfim-logdet-kappa",
         repr(qfim_logdet_kappa),
+        "--qfim-spectrum-bins",
+        str(_positive_int(str(qfim_spectrum_bins))),
     ]
+    if skip_optimization_path_rank:
+        command.append("--skip-optimization-path-rank")
+    if qfim_spectrum_layers is not None:
+        normalized_layers = _comma_separated_ints(
+            ",".join(str(layer) for layer in qfim_spectrum_layers)
+        )
+        command.extend(("--qfim-spectrum-layers", ",".join(map(str, normalized_layers))))
     tolerance_values = (
         () if convergence_tolerances is None else convergence_tolerances
     )
@@ -394,6 +592,26 @@ def _build_visualizer_command(
             raise ValueError("convergence tolerances must be finite and positive")
         command.extend(("--convergence-tolerance", repr(tolerance)))
 
+    if loss_heatmap_only:
+        command.append("--loss-heatmap-only")
+        return tuple(command)
+
+    if convergence_only:
+        command.append("--convergence-only")
+        return tuple(command)
+
+    if optimization_path_rank_only:
+        command.append("--optimization-path-rank-only")
+        return tuple(command)
+
+    if qfim_spectrum_only:
+        command.append("--qfim-spectrum-only")
+        if qfim_spectrum_results_dir is not None:
+            command.extend(("--qfim-spectrum-results-dir", str(qfim_spectrum_results_dir)))
+        if qfim_spectrum_figures_dir is not None:
+            command.extend(("--qfim-spectrum-figures-dir", str(qfim_spectrum_figures_dir)))
+        return tuple(command)
+
     if qfim_logdet_only:
         command.append("--qfim-logdet-only")
         return tuple(command)
@@ -402,13 +620,18 @@ def _build_visualizer_command(
         command.append("--gap-normalized-only")
         return tuple(command)
 
-    # A plain visualization command renders the saved Hessian archive too.
-    # Keep fresh (potentially expensive) analysis opt-in via the mode flags.
-    if not hessian_only and not with_hessian:
-        with_hessian = True
-        reuse_hessian_results = True
-    hessian_requested = bool(hessian_only or with_hessian)
-    if hessian_only:
+    # The runtime's plain mode renders existing Hessians when available.
+    # Only explicit Hessian mode flags can request fresh numerical analysis.
+    hessian_requested = bool(hessian_only or with_hessian or hessian_spectrum_only)
+    command.extend(("--hessian-spectrum-bins", str(_positive_int(str(hessian_spectrum_bins)))))
+    if hessian_spectrum_layers is not None:
+        normalized_layers = _comma_separated_ints(
+            ",".join(str(layer) for layer in hessian_spectrum_layers)
+        )
+        command.extend(("--hessian-spectrum-layers", ",".join(map(str, normalized_layers))))
+    if hessian_spectrum_only:
+        command.append("--hessian-spectrum-only")
+    elif hessian_only:
         command.append("--hessian-only")
     elif with_hessian:
         command.append("--with-hessian")
@@ -489,9 +712,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _run_visualizer(
         args.h_param,
         args.convergence_tolerances,
+        loss_heatmap_only=args.loss_heatmap_only,
+        convergence_only=args.convergence_only,
         gap_normalized_only=args.gap_normalized_only,
+        optimization_path_rank_only=args.optimization_path_rank_only,
+        skip_optimization_path_rank=args.skip_optimization_path_rank,
         qfim_logdet_only=args.qfim_logdet_only,
         qfim_logdet_kappa=args.qfim_logdet_kappa,
+        qfim_spectrum_only=args.qfim_spectrum_only,
+        qfim_spectrum_layers=args.qfim_spectrum_layers,
+        qfim_spectrum_bins=args.qfim_spectrum_bins,
+        qfim_spectrum_results_dir=args.qfim_spectrum_results_dir,
+        qfim_spectrum_figures_dir=args.qfim_spectrum_figures_dir,
+        hessian_spectrum_only=args.hessian_spectrum_only,
+        hessian_spectrum_layers=args.hessian_spectrum_layers,
+        hessian_spectrum_bins=args.hessian_spectrum_bins,
         hessian_only=args.hessian_only,
         with_hessian=args.with_hessian,
         reuse_hessian_results=args.reuse_hessian_results,
