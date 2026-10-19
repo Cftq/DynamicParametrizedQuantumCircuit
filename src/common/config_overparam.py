@@ -4,6 +4,32 @@
 
 
 # ------------------------------------------------------------
+# Compute entry-point defaults and multi-depth/multi-trial QNG settings
+# ------------------------------------------------------------
+# Both compute launchers select QNG when --stage is omitted. An explicit
+# --stage overrides these settings (analysis, all, vqe, qfim, hessian, qng).
+UNITARY_PQC_DEFAULT_STAGE = "qng"
+DPQC_RESET_DEFAULT_STAGE = "qng"
+# None follows MAX_LAYER / DENSE_UNTIL_LAYER / SPARSE_STEP below. Set a
+# positive integer or a sequence, e.g. (1, 2, 4), to select specific depths.
+# QNG runs every selected trial at every selected depth. CLI flags override
+# these settings. Each trial retains its own optimization history and metric.
+QNG_LAYERS = None
+QNG_STEPS = 100
+# None follows NUM_RUNS below (IDs 1..NUM_RUNS). QNG_TRIAL_IDS, when set,
+# takes precedence over QNG_TRIAL_ID and then QNG_NUM_RUNS. QNG_TRIAL_ID
+# retains the original single-trial option; normally leave it as None.
+QNG_NUM_RUNS = None
+QNG_TRIAL_IDS = None
+QNG_TRIAL_ID = None
+QNG_LEARNING_RATE = 0.01
+QNG_REGULARIZATION = 0.001
+QNG_TAU_RHO = 1e-12
+QNG_NEGATIVE_EIGENVALUE_TOLERANCE = 1e-12
+QNG_JVP_CHUNK = 8
+
+
+# ------------------------------------------------------------
 # VQE optimization settings
 # ------------------------------------------------------------
 H_PARAM = 0.10

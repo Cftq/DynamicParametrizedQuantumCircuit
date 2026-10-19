@@ -17,6 +17,7 @@ if str(_SRC_DIR) not in sys.path:
 from common import config_overparam as cfg
 from common.runtime import dpqc_backend
 from common.runtime import dpqc_wsl
+from common.runtime.qng_cli import add_qng_arguments, finalize_qng_arguments
 from common.runtime.shared_parameters import add_parameter_arguments
 
 
@@ -83,33 +84,42 @@ def parse_stage_args(stage: str, argv=None):
         "vqe": "Train the Cartan Unitary-PQC and save optimization results only.",
         "qfim": "Compute Cartan QFIM/HS without training or Hessian calculation.",
         "hessian": "Compute Cartan Hessians independently of VQE and QFIM.",
+        "qng": "Optimize Cartan depths and trials with the reduced-state SLD-QFIM.",
     }
     if stage not in descriptions:
         raise ValueError(f"Unsupported numerical stage: {stage!r}")
     parser = argparse.ArgumentParser(description=descriptions[stage])
     _add_stage_options(
-        parser, training=stage == "vqe", analysis=stage != "vqe",
+        parser, training=stage == "vqe", analysis=stage in ("qfim", "hessian"),
         qfim=stage == "qfim",
     )
+    if stage == "qng":
+        add_qng_arguments(parser)
     args = parser.parse_args(argv)
     args.h_param = _resolve_h_param(args.h_param)
+    if stage == "qng":
+        finalize_qng_arguments(parser, args)
     return args
 
 
 def parse_compute_args(argv=None):
     parser = argparse.ArgumentParser(
         description=("Launch independent Cartan Unitary-PQC programs. "
-                     "The default analysis stage runs QFIM/HS and Hessian only; "
-                     "VQE training requires --stage vqe or --stage all."),
+                     "The default stage follows config_overparam.UNITARY_PQC_DEFAULT_STAGE. "
+                     "QNG settings follow QNG_* and can be overridden with CLI flags."),
     )
     _add_stage_options(parser, training=True, analysis=True, qfim=True)
+    add_qng_arguments(parser)
     parser.add_argument(
-        "--stage", choices=("analysis", "all", "vqe", "qfim", "hessian"),
-        default="analysis",
-        help="analysis (default): QFIM/HS then Hessian; all: include VQE training.",
+        "--stage", choices=("analysis", "all", "vqe", "qfim", "hessian", "qng"),
+        default=cfg.UNITARY_PQC_DEFAULT_STAGE,
+        help=("Stage (default: %(default)s); analysis: QFIM/HS then Hessian; "
+              "all: include VQE training; qng: reduced-state SLD-QFIM depth/trial sweep."),
     )
     args = parser.parse_args(argv)
     args.h_param = _resolve_h_param(args.h_param)
+    if args.stage == "qng":
+        finalize_qng_arguments(parser, args)
     return args
 
 

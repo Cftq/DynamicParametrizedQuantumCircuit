@@ -1,5 +1,93 @@
 # Reset-DPQCの学習・解析・描画
 
+## 縮約状態の SLD-QFIM による複数層・複数試行 QNG
+
+compute の既定の stage は `qng` です。`--stage` を省略すると、設定されたすべての層数と試行IDの組合せを Quantum Natural Gradient で最適化します。
+現在の既定値は **層数 `1, 2, ..., 10, 12, 14, 16`、各層100試行、各試行100 step** です。
+各深さの `P = 60L` 個の角度を既存の回路順に更新します。初期値は共通パラメータバンクから読み込みます。
+同じ層数・試行ID・シード・バンクなら Unitary-PQC と初期値が一致し、同じ試行IDでは浅い回路の初期値が深い回路の先頭部分と一致します。
+各最適化はその初期値から独立に開始します。浅い回路の最適化後の角度を次の深さへ引き継ぐことはありません。
+
+```powershell
+# 既定の層スケジュール・各層100試行・各試行100 stepで QNG を実行
+python src/dpqc/DPQC_overparam_reset_compute.py --h-param 0.1
+
+# 1・2・4層を各3試行（試行ID 1, 2, 3）で実行
+python src/dpqc/DPQC_overparam_reset_compute.py --stage qng --layers 1 2 4 --num-runs 3 --steps 100 --h-param 0.1 --device cpu
+
+# 2層の試行ID 2だけを実行
+python src/dpqc/DPQC_overparam_reset_compute.py --layers 2 --trial-id 2 --steps 100 --h-param 0.1 --learning-rate 0.01 --regularization 0.001
+
+# 非連続の試行IDを選択
+python src/dpqc/DPQC_overparam_reset_compute.py --layers 1 2 --trial-ids 2 4 --steps 100 --h-param 0.1
+```
+
+専用の `DPQC_overparam_reset_qng.py` に同じ引数を渡す場合は `--stage qng` を省略してください。
+既定の stage は [config_overparam.py](../common/config_overparam.py) の `DPQC_RESET_DEFAULT_STAGE = "qng"`、
+`QNG_LAYERS = None` では `MAX_LAYER`・`DENSE_UNTIL_LAYER`・`SPARSE_STEP` の層スケジュール、`QNG_NUM_RUNS = None` では `NUM_RUNS` を使います。
+`QNG_LAYERS = [1, 2, 4]`、`QNG_NUM_RUNS = 3` のように QNG だけを変更できます。
+特定の試行は `QNG_TRIAL_ID` または `QNG_TRIAL_IDS` で選択でき、既定値はいずれも `None` です。
+設定で複数の試行指定が有効なら、`QNG_TRIAL_IDS`、`QNG_TRIAL_ID`、`QNG_NUM_RUNS`、`NUM_RUNS` の順に優先します。
+更新回数は `QNG_STEPS = 100` で、VQE の `STEPS` とは独立です。
+Python API の `run_reset_qng_stage()` も、層数・試行ID・更新回数・学習率などを省略すると、同じ `config_overparam.py` の設定を使います。
+明示したコマンドライン引数が設定ファイルより優先されます。`--num-runs`、`--trial-id`、`--trial-ids` は同時に指定できません。
+`--stage vqe`、`--stage analysis`、`--stage all` の実行内容は従来どおりです。
+
+出力系は Hamiltonian が作用する q0, q1, q2, q3 の順で、計算基底では q0 が最上位です。
+Reset-DPQC の測定結果を平均した非選択的な出力から q4 と環境をトレースし、`rho` は `(16, 16)` になります。
+Unitary-PQC でも同じ出力系・基底順を使用します。`h` は1回の最適化中で固定です。
+
+各試行・各stepの現在の角度で `rho` と全状態微分 `D_i = ∂rho/∂theta_i` を計算し、
+`b_i = Re Tr(H D_i)` と全パラメータ間の完全な SLD-QFIM `F` を構築します。
+`(F + lambda I) v = b` を直接解いて `theta <- theta - eta v` で更新します。
+`F` は SLD の規約（純粋状態では `F = 4 g_FS`）そのもので、正則化前の値を記録します。
+試行間で `F` や勾配を平均・共有せず、各試行の完全な QFIM を使います。
+試行は順番に実行し、同じ深さではコンパイル済みの状態微分評価器を再利用します。
+各試行の履歴を保存してから大きな QFIM 履歴を解放するため、全試行の QFIM 履歴を同時には保持しません。
+
+| オプション | 既定値 | 用途 |
+| --- | --- | --- |
+| `--layers` | 設定の層スケジュール | 1つ以上の層数。例：`--layers 1 2 4` |
+| `--num-runs` | `NUM_RUNS = 100` | 各層で試行ID `1..R` を実行 |
+| `--steps` | `100` | 更新回数 |
+| `--learning-rate` | `0.01` | 固定学習率 `eta > 0` |
+| `--regularization` | `0.001` | 固定対角シフト `lambda > 0` |
+| `--tau-rho` | `1e-12` | 固有値和 `p_a + p_b > tau_rho` の項を採用 |
+| `--negative-eigenvalue-tolerance` | `1e-12` | 丸め誤差としてゼロ補正する負の密度行列固有値の許容幅 |
+| `--jvp-chunk` | `8` | 状態微分の同時計算数。完全なQFIMのサイズは変わりません |
+| `--trial-id` | 未指定 | 各層で1つの試行IDを実行（1始まり） |
+| `--trial-ids` | 未指定 | 各層で指定した試行IDを実行。例：`--trial-ids 2 4` |
+| `--output` | 自動設定 | 1層・1試行ならその結果、複数実行なら集計 NPZ のパス |
+
+`tau_rho` は QFIM のランク閾値や `lambda` と独立です。一方の密度行列固有値がゼロでも、和が閾値を超える項は含めます。
+許容幅を超える負固有値はエラーにします。実数は `float64`、複素数は `complex128` です。
+`--device auto` は QNG では CPU を選びます。`--device gpu` も明示できます。
+デバイス指定は JAX の状態・状態微分の計算に適用されます。固有分解、QFIM の組み立て、正則化付き線形求解は
+CPU 上の NumPy で行い、固有ベクトルや QFIM 自体は微分しません。
+
+各試行の保存配列は `theta_history` が `(steps+1, P)`、`energy_history` が `(steps+1,)`、
+`gradient_history` と `direction_history` が `(steps, P)`、`qfim_history` が `(steps, P, P)`、
+`rho_eigenvalue_history` が `(steps+1, 16)` です。`steps+1` 点の配列は初期状態と最終更新後を含みます。
+1試行の QFIM 履歴の配列サイズは `8 * steps * (60L)^2` bytes です。
+全層・全試行の QFIM 履歴の非圧縮サイズは `8 * R * steps * sum_L((60L)^2)` bytes となります。試行を順次保存しても保存容量は試行数に比例します。
+現在の既定値（13深さ・各100試行・各100 step）では、QFIM 履歴だけでモデルごとに約263 GiB（282,528,000,000 bytes、圧縮前）になります。
+既存の VQE 描画用アーカイブとは別形式です。
+層数と試行IDをそれぞれ1つ選ぶ場合、既定の保存先は `figs/dpqc_reset/u3_cartan/h_<h>/numerical_results/qng/qng_L<L>_trial_<trial_id>.npz` です。
+計量の規約、出力量子ビット・基底順、パラメータ順、固定の `h`、初期値の由来、QNG 設定も保存します。
+
+複数の層数または試行を実行すると、`numerical_results/qng/qng_sweep_results.npz` に集計結果を保存し、
+各試行の履歴は `numerical_results/qng/qng_sweep_results_trials/qng_L<L>_trial_<trial_id>.npz` に保存します。
+その後に層数と試行IDをそれぞれ1つ選んで再実行しても、集計結果が参照する個別ファイルを上書きしません。
+層数の個数を `K`、試行数を `R` とすると、`layers` は `(K,)`、`trial_ids` は `(R,)`、
+`energy_history` は `(K, R, steps+1)`、`initial_energies` と `final_energies` は `(K, R)` です。
+`trial_archive_paths` は各試行の NPZ への相対パス `(K, R)`、`completed` は完了済みの組合せを示す真偽値 `(K, R)` です。
+集計ファイルを試行完了ごとに更新し、`status` に `running`・`failed`・`complete` を記録します。
+全試行の完了時には、試行間の平均と標準偏差 `energy_mean_history`・`energy_std_history` `(K, steps+1)` も保存します。
+完全な QFIM 履歴は個別ファイルに保存され、集計ファイルには重複して格納しません。
+`--output <file.npz>` は1層・1試行ならその試行ファイル、複数実行なら集計ファイルの保存先です。
+複数実行で `--output /dir/experiment.npz` を指定すると、個別ファイルは `/dir/experiment_trials/qng_L<L>_trial_<trial_id>.npz` に保存します。
+集計ファイルの `trial_archive_paths` は、既定の保存先でもカスタム出力でも、集計ファイルから各試行ファイルへのサブディレクトリを含む相対パスになります。
+
 ## step 数と層数に対する平均損失のヒートマップ
 
 保存済みVQE履歴から、横軸を最適化step数、縦軸を層数としたヒートマップを作成します。
@@ -53,19 +141,20 @@ python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --loss-heatmap-o
 
 プロジェクトのルートから実行してください。学習済みデータがある場合、学習を再実行する必要はありません。
 
-計算プログラムは`--device auto/cpu/gpu`に対応しています。このPCでは既定の`auto`で学習はRTX 3080、QFIM・HessianはCPUを使用します。学習する例は`python src/dpqc/DPQC_overparam_reset_compute.py --stage vqe --h-param 0.1`です。解析だけなら`--stage vqe`を省略します。`--stage all`も学習GPU・解析CPUの順で実行し、`--device cpu/gpu`の明示指定は選択した全工程に適用します。[GPU実行・環境設定](README_gpu.md)も参照してください。
+計算プログラムは`--device auto/cpu/gpu`に対応しています。このPCでは既定の`auto`でVQEはRTX 3080、QNG・QFIM・HessianはCPUを使用します。従来のVQEを実行する例は`python src/dpqc/DPQC_overparam_reset_compute.py --stage vqe --h-param 0.1`です。解析だけなら`--stage analysis`を指定します。`--stage all`もVQEをGPU、解析をCPUの順で実行し、`--device cpu/gpu`の明示指定は選択した全工程に適用します。[GPU実行・環境設定](README_gpu.md)も参照してください。
 
 | ファイル | 実行する処理 |
 | --- | --- |
 | `DPQC_overparam_reset_vqe.py` | 変分量子回路の学習とパラメータ履歴の保存 |
+| `DPQC_overparam_reset_qng.py` | 複数層・複数試行の縮約状態 SLD-QFIM による QNG |
 | `DPQC_overparam_reset_qfim.py` | ランダムなパラメータ点におけるQFIM計算 |
 | `DPQC_overparam_reset_hessian.py` | ランダムなパラメータ点におけるHessian計算 |
-| `DPQC_overparam_reset_compute.py` | QFIMとHessianの計算を別プロセスで順に実行 |
+| `DPQC_overparam_reset_compute.py` | 既定で複数層・複数試行QNG。`--stage`でVQEや解析も選択可能 |
 | `DPQC_overparam_reset_visualize.py` | 保存済みデータから図を描画 |
 | `dpqc_reset_visualize_runtime.py` | reset専用の描画処理。可視化の入口から自動的に呼び出されます |
 | `dpqc_reset_model.py` | 共通の回路・パラメータ定義・保存先・モデル情報 |
 
-学習が必要な場合だけ実行します。
+従来のVQE学習が必要な場合は次を実行します。
 
 ```powershell
 python src/dpqc/DPQC_overparam_reset_vqe.py --h-param 0.1
@@ -78,10 +167,10 @@ python src/dpqc/DPQC_overparam_reset_qfim.py --h-param 0.1
 python src/dpqc/DPQC_overparam_reset_hessian.py --h-param 0.1
 ```
 
-両方を計算する場合は次のコマンドでも実行できます。**従来と異なり、既定の処理は `analysis` であり、学習は実行しません。**
+両方を計算する場合は `--stage analysis` を指定します。**`--stage` を省略すると、設定された層数・試行数でQNGを実行します。**
 
 ```powershell
-python src/dpqc/DPQC_overparam_reset_compute.py --h-param 0.1
+python src/dpqc/DPQC_overparam_reset_compute.py --stage analysis --h-param 0.1
 ```
 
 学習・QFIM・Hessianの保存データが揃っていれば、次のコマンドで再計算せずに描画できます。

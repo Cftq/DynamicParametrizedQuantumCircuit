@@ -2,7 +2,8 @@
 # coding: utf-8
 """Launch independent 60-parameter Cartan Unitary-PQC programs.
 
-The default ``analysis`` stage computes QFIM/HS and Hessian without training.
+The configured default stage is ``qng``: a reduced-state SLD-QNG depth/trial sweep.
+Use --stage analysis to compute QFIM/HS and Hessian without training.
 QFIM reuses saved VQE parameter samples for optimization-path analysis;
 ``--random-only`` skips that path and needs no VQE archive. Hessians are
 always independent of saved VQE/QFIM results. Each stage has its own file:
@@ -10,8 +11,11 @@ always independent of saved VQE/QFIM results. Each stage has its own file:
     python src/unitary_pqc/unitary_pqc_overparam_vqe.py --h-param 0.1
     python src/unitary_pqc/unitary_pqc_overparam_qfim.py --h-param 0.1
     python src/unitary_pqc/unitary_pqc_overparam_hessian.py --h-param 0.1
+    python src/unitary_pqc/unitary_pqc_overparam_qng.py --h-param 0.1 --layers 1 2 --num-runs 3
 
-Unlike the former default, training now requires explicit --stage vqe/all.
+Omitting --stage uses config_overparam.UNITARY_PQC_DEFAULT_STAGE.
+Multi-depth/multi-trial QNG uses the shared QNG_* settings unless CLI flags override
+them. Explicit --stage all runs the VQE/QFIM/Hessian sequence.
 Training uses the shared VQE_EARLY_STOPPING_* settings in config_overparam.py;
 For every h, the defaults are a maximum of 10,000 updates (STEPS) with early
 stopping enabled; per-trial stopping metadata is saved.
@@ -42,6 +46,7 @@ if str(_MODULE_DIR) not in sys.path:
 import unitary_pqc_overparam_cli as _cli
 from common.runtime import dpqc_backend
 from common.runtime import dpqc_wsl
+from common.runtime.qng_cli import qng_subprocess_arguments
 
 _parse_cli_args = _cli.parse_compute_args
 _positive_int = _cli._positive_int
@@ -56,7 +61,7 @@ def _stage_module(stage):
 
 
 def _launch_stage_subprocess(stage, args) -> int:
-    if stage not in ("vqe", "qfim", "hessian"):
+    if stage not in ("vqe", "qfim", "hessian", "qng"):
         raise ValueError(f"Unsupported subprocess stage: {stage!r}")
     command = [
         sys.executable,
@@ -70,6 +75,8 @@ def _launch_stage_subprocess(stage, args) -> int:
         command.extend(("--parameter-bank-dir", str(args.parameter_bank_dir)))
     if stage == "vqe":
         command.extend(("--vqe-batch-size", str(args.vqe_batch_size)))
+    elif stage == "qng":
+        command.extend(qng_subprocess_arguments(args))
     else:
         command.extend(("--analysis-batch-size", str(args.analysis_batch_size)))
     if stage == "qfim" and args.random_only:
@@ -108,7 +115,8 @@ def run_unitary_pqc_overparam(
     """Legacy in-process CPU API: train, then run all numerical analyses.
 
     For analysis without training, call the separate qfim/hessian stage
-    functions or use the default command-line launcher instead. Use the CLI
+    functions or use the command-line launcher with --stage analysis. The
+    configured CLI default is QNG. Use the CLI
     with --stage all for GPU training followed by CPU analyses in separate
     processes; this compatibility API retains its original CPU execution.
     """
@@ -133,6 +141,7 @@ def run_unitary_pqc_overparam(
 
 
 _STAGE_EXPORTS = {
+    "qng": {"run_unitary_pqc_qng_stage"},
     "vqe": {
         "_vqe_sample_slot_by_iteration", "make_vqe_batch_runner",
         "_pad_vqe_theta_batch", "_resolve_vqe_batch_size",

@@ -18,6 +18,7 @@ from common.runtime.dpqc_backend import report_process_failure
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 RUNTIME_CONFIG = _PROJECT_ROOT / ".dpqc-gpu-wsl.json"
+_PATH_OPTIONS = frozenset(("--output", "--parameter-bank-dir"))
 
 
 def _linux_path(value: str) -> str:
@@ -26,6 +27,14 @@ def _linux_path(value: str) -> str:
         path = PureWindowsPath(value)
         return "/mnt/" + path.drive[0].lower() + "/" + "/".join(path.parts[1:])
     return value
+
+
+def _linux_option_path(value: str) -> str:
+    """Translate path-option values, including relative Windows separators."""
+    converted = _linux_path(value)
+    if converted != value or value.startswith("/"):
+        return converted
+    return value.replace("\\", "/")
 
 
 def _forward_arguments(argv, device, *, preserve_auto=False):
@@ -37,9 +46,16 @@ def _forward_arguments(argv, device, *, preserve_auto=False):
             continue
         if argument.startswith("--device="):
             continue
+        if argument in _PATH_OPTIONS:
+            forwarded.append(argument)
+            value = next(iterator, None)
+            if value is not None:
+                forwarded.append(_linux_option_path(value))
+            continue
         if argument.startswith("--") and "=" in argument:
             flag, value = argument.split("=", 1)
-            forwarded.append(flag + "=" + _linux_path(value))
+            convert = _linux_option_path if flag in _PATH_OPTIONS else _linux_path
+            forwarded.append(flag + "=" + convert(value))
         else:
             forwarded.append(_linux_path(argument))
     # VQE auto selects the verified GPU. Multi-stage launchers preserve auto

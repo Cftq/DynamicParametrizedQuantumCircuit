@@ -76,7 +76,7 @@ def add_device_argument(parser: argparse.ArgumentParser):
         default=_device_name(),
         help=(
             "JAX device: auto uses GPU when available for VQE and CPU for "
-            "QFIM/Hessian; cpu/gpu explicitly select one device for all "
+            "QFIM/Hessian/QNG; cpu/gpu explicitly select one device for all "
             "requested stages (default: DPQC_DEVICE environment variable, "
             "otherwise auto)."
         ),
@@ -90,10 +90,10 @@ def resolve_stage_device(device, stage):
     choices (including DPQC_DEVICE) override the per-stage automatic policy.
     Each numerical stage must run in a fresh process when devices differ.
     """
-    if stage not in ("vqe", "qfim", "hessian"):
+    if stage not in ("vqe", "qfim", "hessian", "qng"):
         raise ValueError(f"Unsupported numerical stage: {stage!r}.")
     chosen = _device_name(device)
-    if chosen == "auto" and stage in ("qfim", "hessian"):
+    if chosen == "auto" and stage in ("qfim", "hessian", "qng"):
         return "cpu"
     return chosen
 
