@@ -16,7 +16,7 @@ DPQC_RESET_DEFAULT_STAGE = "qng"
 # QNG runs every selected trial at every selected depth. CLI flags override
 # these settings. Each trial retains its own optimization history and metric.
 QNG_LAYERS = None
-QNG_STEPS = 100
+QNG_STEPS = 3000
 # None follows NUM_RUNS below (IDs 1..NUM_RUNS). QNG_TRIAL_IDS, when set,
 # takes precedence over QNG_TRIAL_ID and then QNG_NUM_RUNS. QNG_TRIAL_ID
 # retains the original single-trial option; normally leave it as None.
