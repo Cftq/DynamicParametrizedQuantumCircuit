@@ -24,7 +24,6 @@ __pycache__/
 /anticomm_graphs/
 /figs/
 /*.ipynb
-!/implement.ipynb
 /config.yaml
 /plot.config
 /FILE_SPECIFICATIONS.md
