@@ -44,7 +44,7 @@ def test_sweep_runs_every_depth_trial_with_independent_qfim(
     eta, regularization = 0.02, 0.03
     bank_path = tmp_path / "bank"
     path = qng_stage.run_qng_stage(
-        circuit, layers=depths, trial_ids=trials, steps=1,
+        circuit, layers=depths, trial_ids=trials, steps=1, solver="exact",
         learning_rate=eta, regularization=regularization, h_param=0.25,
         parameter_seed=31, parameter_bank_dir=bank_path, device="cpu",
     )
@@ -127,8 +127,11 @@ def test_sweep_runs_every_depth_trial_with_independent_qfim(
         bank.get(2, trial_ids=[2])[0], evaluators[0]["evaluate"],
         steps=1, learning_rate=eta, regularization=regularization,
     )
-    for name, values in isolated.items():
-        np.testing.assert_allclose(saved_trials[2, 2][name], values, atol=1e-13)
+    for name in (
+        "theta_history", "energy_history", "gradient_history",
+        "direction_history", "qfim_history", "rho_eigenvalue_history",
+    ):
+        np.testing.assert_allclose(saved_trials[2, 2][name], isolated[name], atol=1e-13)
 
     if circuit == "reset":
         from dpqc import dpqc_reset_model
@@ -173,7 +176,7 @@ def test_failure_keeps_completed_trials_and_marks_summary(monkeypatch, tmp_path)
     output = tmp_path / "custom" / "experiment.npz"
     with pytest.raises(RuntimeError, match="injected second-trial failure"):
         qng_stage.run_qng_stage(
-            "unitary", layers=[1], num_runs=2, steps=1, device="cpu",
+            "unitary", layers=[1], num_runs=2, steps=1, device="cpu", solver="exact",
             parameter_bank_dir=tmp_path / "bank", output=output,
         )
     summary = _read_archive(output)
@@ -199,14 +202,14 @@ def test_custom_summaries_do_not_overwrite_other_sweeps(monkeypatch, tmp_path):
 
     monkeypatch.setattr(qng, "make_qng_evaluator", simple_factory)
     first = qng_stage.run_qng_stage(
-        "unitary", layers=1, num_runs=2, steps=1, device="cpu",
+        "unitary", layers=1, num_runs=2, steps=1, device="cpu", solver="exact",
         parameter_bank_dir=tmp_path / "bank", output=tmp_path / "unitary.npz",
     )
     first_summary = _read_archive(first)
     first_paths = [first.parent / str(name) for name in first_summary["trial_archive_paths"].ravel()]
     before = [archive.read_bytes() for archive in first_paths]
     second = qng_stage.run_qng_stage(
-        "reset", layers=1, num_runs=2, steps=1, device="cpu",
+        "reset", layers=1, num_runs=2, steps=1, device="cpu", solver="exact",
         parameter_bank_dir=tmp_path / "bank", output=tmp_path / "reset.npz",
     )
     second_summary = _read_archive(second)

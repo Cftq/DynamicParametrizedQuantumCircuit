@@ -3,6 +3,9 @@
 """Launch independent 60-parameter Cartan Unitary-PQC programs.
 
 The configured default stage is ``qng``: a reduced-state SLD-QNG depth/trial sweep.
+Without --stage or --solver, QNG uses cached_woodbury (metric refresh: 20).
+Use --solver exact
+for the legacy dense solver, or --solver cached_lowrank --metric-rank 64 for SVD.
 Use --stage analysis to compute QFIM/HS and Hessian without training.
 QFIM reuses saved VQE parameter samples for optimization-path analysis;
 ``--random-only`` skips that path and needs no VQE archive. Hessians are

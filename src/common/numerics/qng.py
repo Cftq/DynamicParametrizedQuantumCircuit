@@ -8,8 +8,10 @@ autodiff; neither the eigenvectors nor the QFIM are differentiated.
 from __future__ import annotations
 
 import operator
+from time import perf_counter
 
 import numpy as np
+from scipy.linalg import solve_triangular
 
 from common.runtime.dpqc_precision import ensure_jax_x64
 
@@ -115,17 +117,149 @@ def sld_qfim(
     return _qfim_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho)
 
 
+def _gram_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho):
+    """Pack Hermitian tangents into d**2 real rows, without forming F."""
+    in_eigenbasis = eigenvectors.conj().T @ derivatives @ eigenvectors
+    diagonal_weights = np.zeros_like(eigenvalues)
+    # The dense implementation thresholds sums, including the diagonal 2*p.
+    np.divide(
+        1.0, np.sqrt(eigenvalues), out=diagonal_weights,
+        where=2.0 * eigenvalues > tau_rho,
+    )
+    first, second = np.triu_indices(eigenvalues.size, k=1)
+    sums = eigenvalues[first] + eigenvalues[second]
+    offdiagonal_weights = np.zeros_like(sums)
+    np.divide(2.0, np.sqrt(sums), out=offdiagonal_weights, where=sums > tau_rho)
+    diagonal = np.real(np.diagonal(in_eigenbasis, axis1=1, axis2=2))
+    offdiagonal = in_eigenbasis[:, first, second]
+    gram = np.concatenate((
+        diagonal * diagonal_weights,
+        offdiagonal.real * offdiagonal_weights,
+        offdiagonal.imag * offdiagonal_weights,
+    ), axis=1).T.copy()
+    if not np.all(np.isfinite(gram)):
+        raise FloatingPointError("SLD-QFIM Gram factor contains non-finite values.")
+    return gram
+
+
+def sld_qfim_gram(
+    rho, derivatives, *, tau_rho=1e-12, negative_eigenvalue_tolerance=1e-12,
+):
+    """Return real A of shape (d**2, P), with ``A.T @ A == sld_qfim(...)``.
+
+    Excluded spectral pairs remain zero rows, keeping cache shapes fixed.
+    The density eigenvalue sum cutoff is identical to the dense definition;
+    it is unrelated to any optional approximation rank.
+    """
+    tau_rho = _nonnegative(tau_rho, "tau_rho")
+    tolerance = _nonnegative(
+        negative_eigenvalue_tolerance, "negative_eigenvalue_tolerance",
+    )
+    rho, eigenvalues, eigenvectors = _density_spectrum(rho, tolerance)
+    derivatives = _derivative_array(derivatives, rho.shape[0])
+    return _gram_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho)
+
+
+def factor_qng_gram(gram, *, regularization, metric_rank=None):
+    """Cache A and Cholesky of the smaller regularized primal/dual system.
+
+    ``metric_rank=None`` performs no SVD. A positive rank retains at most
+    min(A.shape) singular directions, with effective A = Sigma_r V_r.T.
+    No parameter-square array is formed when the dual system is smaller.
+    """
+    gram = _array(gram, "gram")
+    if gram.ndim != 2 or min(gram.shape) == 0:
+        raise ValueError("gram must have shape (M, P) with M, P > 0.")
+    regularization = _nonnegative(regularization, "regularization", positive=True)
+    singular_values = np.empty(0, dtype=np.float64)
+    if metric_rank is not None:
+        metric_rank = _integer(metric_rank, "metric_rank", minimum=1)
+        _, singular_values, right = np.linalg.svd(gram, full_matrices=False)
+        retained_rank = min(metric_rank, singular_values.size)
+        gram = singular_values[:retained_rank, None] * right[:retained_rank]
+    else:
+        retained_rank = min(gram.shape)
+        gram = gram.copy()
+    solve_space = "primal" if gram.shape[1] <= gram.shape[0] else "dual"
+    regularized = gram.T @ gram if solve_space == "primal" else gram @ gram.T
+    regularized.flat[::regularized.shape[0] + 1] += regularization
+    cholesky = np.linalg.cholesky(regularized)
+    if not np.all(np.isfinite(cholesky)):
+        raise FloatingPointError("Regularised Gram factorization is non-finite.")
+    return {
+        "gram": gram, "cholesky": cholesky, "solve_space": solve_space,
+        "regularization": regularization, "retained_rank": retained_rank,
+        "singular_values": singular_values,
+        "cache_bytes": gram.nbytes + cholesky.nbytes + singular_values.nbytes,
+    }
+
+
+def _cholesky_solve(cholesky, right):
+    intermediate = solve_triangular(cholesky, right, lower=True, check_finite=False)
+    return solve_triangular(
+        cholesky, intermediate, lower=True, trans="T", check_finite=False,
+    )
+
+
+def solve_qng_gram(factor, gradient, *, residual_tolerance=1e-7):
+    """Solve with a cached factor and verify the residual against its metric.
+
+    At most two iterative refinements reduce Woodbury cancellation error.
+    Residuals use A.T@(A@v) + lambda*v, never a dense QFIM on the dual path.
+    """
+    gradient = _array(gradient, "gradient")
+    gram = factor["gram"]
+    if gradient.shape != (gram.shape[1],):
+        raise ValueError("gradient must have shape (P,) matching gram.")
+    residual_tolerance = _nonnegative(
+        residual_tolerance, "residual_tolerance", positive=True,
+    )
+    regularization = factor["regularization"]
+
+    def solve(right):
+        if factor["solve_space"] == "primal":
+            return _cholesky_solve(factor["cholesky"], right)
+        projected = _cholesky_solve(factor["cholesky"], gram @ right)
+        return (right - gram.T @ projected) / regularization
+
+    direction = solve(gradient)
+    gradient_norm = max(float(np.linalg.norm(gradient)), np.finfo(np.float64).tiny)
+    refinement_steps = 0
+    while True:
+        residual = gradient - (gram.T @ (gram @ direction) + regularization * direction)
+        residual_norm = float(np.linalg.norm(residual))
+        relative_residual = residual_norm / gradient_norm
+        if not np.all(np.isfinite(direction)) or not np.isfinite(relative_residual):
+            raise FloatingPointError("Regularised QNG solve is non-finite.")
+        if relative_residual <= residual_tolerance:
+            break
+        if refinement_steps == 2:
+            raise FloatingPointError(
+                f"QNG solve relative residual {relative_residual:.6g} exceeds "
+                f"tolerance {residual_tolerance:.6g}."
+            )
+        direction += solve(residual)
+        refinement_steps += 1
+    return {
+        "direction": direction, "residual_norm": residual_norm,
+        "relative_residual": relative_residual, "refinement_steps": refinement_steps,
+    }
+
+
 def make_qng_evaluator(
     rho_fn, hamiltonian, *, tau_rho=1e-12,
     negative_eigenvalue_tolerance=1e-12, jvp_chunk=8,
 ):
-    """Evaluate rho, D, E, b and F at the same current parameter vector.
+    """Build a reusable dense/Gram evaluator and current-energy AD evaluator.
 
     ``rho_fn`` must be JAX differentiable and return the reduced state in
     the same computational basis as the fixed ``hamiltonian``. Derivative
-    directions are processed in chunks, but the returned F contains all
-    parameter correlations. The returned callable is deliberately not a
-    JIT/autodiff target, so invalid density spectra raise normal exceptions.
+    directions are processed in chunks without allocating a P-by-P identity.
+    Calling the result preserves the original dense API; ``.gram(theta)``
+    returns A instead of F, and ``.value_and_grad(theta)`` uses reverse-mode
+    AD without density tangents or metric construction. ``.value(theta)``
+    only evaluates the state/energy. The host spectral algebra is deliberately
+    outside JIT/autodiff, so invalid density spectra raise normal exceptions.
     """
     ensure_jax_x64()
     tau_rho = _nonnegative(tau_rho, "tau_rho")
@@ -145,38 +279,119 @@ def make_qng_evaluator(
     def density(theta):
         return jnp.asarray(rho_fn(theta), dtype=jnp.complex128)
 
+    hamiltonian_jax = jnp.asarray(hamiltonian)
+
+    def energy_with_state(theta):
+        rho = density(theta)
+        return jnp.real(jnp.einsum("ab,ba->", hamiltonian_jax, rho)), rho
+
+    state_and_energy = jax.jit(energy_with_state)
+    state_energy_gradient = jax.jit(jax.value_and_grad(energy_with_state, has_aux=True))
+
     @jax.jit
     def state_and_derivatives(theta):
         rho, rho_jvp = jax.linearize(density, theta)
         count = theta.shape[0]
         chunk = min(jvp_chunk, count)
-        padding = (-count) % chunk
-        directions = jnp.pad(jnp.eye(count, dtype=jnp.float64), ((0, padding), (0, 0)))
-        blocks = directions.reshape((-1, chunk, count))
-        derivatives = jax.lax.map(jax.vmap(rho_jvp), blocks)
+        def derivative_block(block):
+            indices = block * chunk + jnp.arange(chunk)
+            directions = jax.nn.one_hot(indices, count, dtype=jnp.float64)
+            return jax.vmap(rho_jvp)(directions)
+
+        derivatives = jax.lax.map(derivative_block, jnp.arange((count + chunk - 1) // chunk))
         derivatives = derivatives.reshape((-1,) + rho.shape)[:count]
         return rho, derivatives
 
-    def evaluate(theta):
-        ensure_jax_x64()
-        theta = _theta_array(theta)
-        rho, derivatives = state_and_derivatives(jnp.asarray(theta, dtype=jnp.float64))
+    def validate_state(rho):
         rho, eigenvalues, eigenvectors = _density_spectrum(rho, tolerance)
         if rho.shape != hamiltonian.shape:
             raise ValueError("rho and hamiltonian must have the same shape and basis.")
+        return rho, eigenvalues, eigenvectors
+
+    def evaluate_metric(theta, *, dense):
+        ensure_jax_x64()
+        theta = _theta_array(theta)
+        started = perf_counter()
+        rho, derivatives = state_and_derivatives(jnp.asarray(theta, dtype=jnp.float64))
+        rho, eigenvalues, eigenvectors = validate_state(rho)
         derivatives = _derivative_array(derivatives, rho.shape[0])
+        gradient_started = perf_counter()
         energy = np.float64(np.real(np.einsum("ab,ba->", hamiltonian, rho)))
         gradient = np.asarray(
             np.real(np.einsum("ab,iba->i", hamiltonian, derivatives)), dtype=np.float64,
         )
-        qfim = _qfim_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho)
+        gradient_seconds = perf_counter() - gradient_started
+        metric_fn = _qfim_from_spectrum if dense else _gram_from_spectrum
+        metric = metric_fn(derivatives, eigenvalues, eigenvectors, tau_rho)
         if not np.isfinite(energy) or not np.all(np.isfinite(gradient)):
             raise FloatingPointError("Energy or energy gradient is non-finite.")
         return {
             "rho": rho, "derivatives": derivatives, "energy": energy,
-            "gradient": gradient, "qfim": qfim, "rho_eigenvalues": eigenvalues,
+            "gradient": gradient, "qfim" if dense else "gram": metric,
+            "rho_eigenvalues": eigenvalues, "gradient_seconds": gradient_seconds,
+            "metric_seconds": perf_counter() - started - gradient_seconds,
         }
 
+    def evaluate(theta):
+        return evaluate_metric(theta, dense=True)
+
+    def gram(theta):
+        return evaluate_metric(theta, dense=False)
+
+    def value_and_grad(theta):
+        ensure_jax_x64()
+        theta = _theta_array(theta)
+        (energy, rho), gradient = state_energy_gradient(jnp.asarray(theta, dtype=jnp.float64))
+        rho, eigenvalues, _ = validate_state(rho)
+        energy = np.float64(energy)
+        gradient = _array(gradient, "gradient")
+        if not np.isfinite(energy):
+            raise FloatingPointError("Energy is non-finite.")
+        return {
+            "rho": rho, "energy": energy, "gradient": gradient,
+            "rho_eigenvalues": eigenvalues,
+        }
+
+    def value(theta):
+        ensure_jax_x64()
+        theta = _theta_array(theta)
+        energy, rho = state_and_energy(jnp.asarray(theta, dtype=jnp.float64))
+        rho, eigenvalues, _ = validate_state(rho)
+        energy = np.float64(energy)
+        if not np.isfinite(energy):
+            raise FloatingPointError("Energy is non-finite.")
+        return {"rho": rho, "energy": energy, "rho_eigenvalues": eigenvalues}
+
+    warmed = set()
+
+    def warmup(theta, *, metric=True, gradient=False, value=True):
+        """Compile once per shape and synchronize warmup outside timed updates."""
+        theta = jnp.asarray(_theta_array(theta), dtype=jnp.float64)
+        functions = []
+        if metric:
+            functions.append(("derivatives", state_and_derivatives))
+        if gradient:
+            functions.append(("gradient", state_energy_gradient))
+        if value:
+            functions.append(("value", state_and_energy))
+        compile_seconds = warmup_seconds = 0.0
+        for name, function in functions:
+            signature = (name, theta.shape)
+            if signature in warmed:
+                continue
+            started = perf_counter()
+            compiled = function.lower(theta).compile()
+            compile_seconds += perf_counter() - started
+            started = perf_counter()
+            jax.block_until_ready(compiled(theta))
+            warmup_seconds += perf_counter() - started
+            warmed.add(signature)
+        return {"compile_seconds": compile_seconds, "warmup_seconds": warmup_seconds}
+
+    evaluate.gram = gram
+    evaluate.value_and_grad = value_and_grad
+    evaluate.value = value
+    evaluate.warmup = warmup
     return evaluate
 
 
@@ -199,22 +414,63 @@ def qng_step(theta, evaluation, *, learning_rate, regularization):
     theta_next = theta - learning_rate * direction
     if not np.all(np.isfinite(direction)) or not np.all(np.isfinite(theta_next)):
         raise FloatingPointError("Regularised QNG update contains non-finite values.")
+    residual_norm = float(np.linalg.norm(regularized @ direction - gradient))
+    relative_residual = residual_norm / max(
+        float(np.linalg.norm(gradient)), np.finfo(np.float64).tiny,
+    )
+    if not np.isfinite(relative_residual) or relative_residual > 1e-7:
+        raise FloatingPointError(
+            f"Dense QNG solve relative residual {relative_residual:.6g} "
+            "exceeds tolerance 1e-7."
+        )
     return {
         "theta_next": theta_next, "direction": direction,
-        "regularized_qfim": regularized,
+        "regularized_qfim": regularized, "residual_norm": residual_norm,
+        "relative_residual": relative_residual, "refinement_steps": 0,
     }
 
 
-def run_qng(theta0, evaluate, *, steps, learning_rate, regularization):
-    """Run one trial with fixed hyperparameters and reevaluate every step.
+def run_qng(
+    theta0, evaluate, *, steps, learning_rate, regularization, solver="exact",
+    metric_refresh=20, metric_rank=None, store_qfim_history=None,
+):
+    """Run one trial, keeping every gradient current and metric caches local.
 
-    State/energy histories include the final iterate (``steps + 1`` entries).
-    Gradient, direction and *unregularised* full-QFIM histories describe the
-    ``steps`` updates, with entry t evaluated at ``theta_history[t]``.
+    ``exact`` preserves the dense callable API and full update histories.
+    Fast solvers require the extra methods from ``make_qng_evaluator`` and
+    store compact effective-Gram snapshots only at ``metric_update_steps``.
+    ``metric_source_steps[t]`` identifies the snapshot used for update t.
+    Optional dense histories preserve one entry per update, repeating cached
+    metrics. ``qfim_history_steps`` identifies their source refresh iterates.
+
+    JAX compilation and first executions are measured before optimization.
+    Metric timing includes density tangents and host spectral algebra. Refresh
+    gradients reuse those current tangents; other updates use scalar-energy
+    AD. Memory statistics
+    count retained NumPy arrays, not process RSS or JAX/device workspaces.
     """
+    total_started = perf_counter()
     steps = _integer(steps, "steps", minimum=0)
     learning_rate = _nonnegative(learning_rate, "learning_rate", positive=True)
     regularization = _nonnegative(regularization, "regularization", positive=True)
+    choices = ("exact", "woodbury", "cached_woodbury", "cached_lowrank")
+    if solver not in choices:
+        raise ValueError(f"solver must be one of {choices}.")
+    metric_refresh = _integer(metric_refresh, "metric_refresh", minimum=1)
+    if metric_rank is not None:
+        metric_rank = _integer(metric_rank, "metric_rank", minimum=1)
+        if solver != "cached_lowrank":
+            raise ValueError("metric_rank is only supported by cached_lowrank.")
+    if store_qfim_history is None:
+        store_qfim_history = solver == "exact"
+    elif not isinstance(store_qfim_history, (bool, np.bool_)):
+        raise ValueError("store_qfim_history must be a boolean or None.")
+    fast = solver != "exact"
+    if fast and not all(callable(getattr(evaluate, name, None)) for name in (
+        "gram", "value_and_grad", "value",
+    )):
+        raise ValueError("Fast QNG requires an evaluator with gram, value_and_grad and value methods.")
+    refresh = 1 if solver in ("exact", "woodbury") else metric_refresh
     theta = _theta_array(theta0).copy()
     count = theta.size
     result = {
@@ -222,10 +478,48 @@ def run_qng(theta0, evaluate, *, steps, learning_rate, regularization):
         "energy_history": np.empty(steps + 1, dtype=np.float64),
         "gradient_history": np.empty((steps, count), dtype=np.float64),
         "direction_history": np.empty((steps, count), dtype=np.float64),
-        "qfim_history": np.empty((steps, count, count), dtype=np.float64),
+        "metric_source_steps": np.empty(steps, dtype=np.int64),
+        "residual_norm_history": np.empty(steps, dtype=np.float64),
+        "relative_residual_history": np.empty(steps, dtype=np.float64),
+        "refinement_steps_history": np.zeros(steps, dtype=np.int64),
+        "elapsed_seconds_history": np.empty(steps + 1, dtype=np.float64),
     }
+    for name in ("gradient", "metric", "factorization", "solve", "step"):
+        result[f"{name}_seconds_history"] = np.zeros(steps, dtype=np.float64)
+    qfim_history, gram_history, update_steps, qfim_steps = [], [], [], []
+    solve_spaces, retained_ranks = [], []
+    factor = None
+    cached_dense = None
+    cache_bytes_peak = 0
+    warmup = {"compile_seconds": 0.0, "warmup_seconds": 0.0}
+    if callable(getattr(evaluate, "warmup", None)):
+        warmup = evaluate.warmup(
+            theta, metric=steps > 0,
+            gradient=fast and steps > 1 and refresh > 1, value=True,
+        )
+    optimization_started = perf_counter()
     for step in range(steps + 1):
-        evaluation = evaluate(theta)
+        step_started = perf_counter()
+        if step == steps and callable(getattr(evaluate, "value", None)):
+            evaluation = evaluate.value(theta)
+        elif fast and step % refresh == 0:
+            evaluation = evaluate.gram(theta)
+            gradient_seconds = float(evaluation.get("gradient_seconds", 0.0))
+            result["gradient_seconds_history"][step] = gradient_seconds
+            result["metric_seconds_history"][step] = (
+                perf_counter() - step_started - gradient_seconds
+            )
+        elif fast:
+            evaluation = evaluate.value_and_grad(theta)
+            result["gradient_seconds_history"][step] = perf_counter() - step_started
+        else:
+            evaluation = evaluate(theta)
+            if step < steps:
+                gradient_seconds = float(evaluation.get("gradient_seconds", 0.0))
+                result["gradient_seconds_history"][step] = gradient_seconds
+                result["metric_seconds_history"][step] = (
+                    perf_counter() - step_started - gradient_seconds
+                )
         result["theta_history"][step] = theta
         result["energy_history"][step] = evaluation["energy"]
         if step == 0:
@@ -234,13 +528,119 @@ def run_qng(theta0, evaluate, *, steps, learning_rate, regularization):
                 (steps + 1, dimension), dtype=np.float64,
             )
         result["rho_eigenvalue_history"][step] = evaluation["rho_eigenvalues"]
+        result["elapsed_seconds_history"][step] = perf_counter() - optimization_started
         if step == steps:
             break
-        update = qng_step(
-            theta, evaluation, learning_rate=learning_rate, regularization=regularization,
-        )
-        result["gradient_history"][step] = evaluation["gradient"]
-        result["direction_history"][step] = update["direction"]
-        result["qfim_history"][step] = evaluation["qfim"]
-        theta = update["theta_next"]
+        gradient = _array(evaluation["gradient"], "gradient")
+        if gradient.shape != theta.shape:
+            raise ValueError("gradient must have shape (P,).")
+        if fast:
+            if step % refresh == 0:
+                started = perf_counter()
+                factor = factor_qng_gram(
+                    evaluation["gram"], regularization=regularization,
+                    metric_rank=metric_rank if solver == "cached_lowrank" else None,
+                )
+                result["factorization_seconds_history"][step] = perf_counter() - started
+                # The cache and its history snapshot share immutable storage.
+                gram_history.append(factor["gram"])
+                if store_qfim_history:
+                    cached_dense = factor["gram"].T @ factor["gram"]
+                update_steps.append(step)
+                solve_spaces.append(factor["solve_space"])
+                retained_ranks.append(factor["retained_rank"])
+                cache_bytes_peak = max(cache_bytes_peak, factor["cache_bytes"])
+            if store_qfim_history:
+                qfim_history.append(cached_dense)
+                qfim_steps.append(update_steps[-1])
+            started = perf_counter()
+            update = solve_qng_gram(factor, gradient)
+        else:
+            qfim = _array(evaluation["qfim"], "qfim")
+            if qfim.shape != (count, count):
+                raise ValueError("qfim must have shape (P, P).")
+            update_steps.append(step)
+            solve_spaces.append("primal")
+            retained_ranks.append(count)
+            cache_bytes_peak = max(cache_bytes_peak, 2 * qfim.nbytes)
+            if store_qfim_history:
+                qfim_history.append(qfim)
+                qfim_steps.append(step)
+            started = perf_counter()
+            update = qng_step(
+                theta, evaluation, learning_rate=learning_rate,
+                regularization=regularization,
+            )
+        result["solve_seconds_history"][step] = perf_counter() - started
+        direction = update["direction"]
+        theta = theta - learning_rate * direction
+        if not np.all(np.isfinite(theta)) or not np.all(np.isfinite(direction)):
+            raise FloatingPointError("Regularised QNG update contains non-finite values.")
+        result["gradient_history"][step] = gradient
+        result["direction_history"][step] = direction
+        result["metric_source_steps"][step] = update_steps[-1]
+        result["residual_norm_history"][step] = update["residual_norm"]
+        result["relative_residual_history"][step] = update["relative_residual"]
+        result["refinement_steps_history"][step] = update["refinement_steps"]
+        result["step_seconds_history"][step] = perf_counter() - step_started
+    optimization_seconds = perf_counter() - optimization_started
+    result.update({
+        "qfim_history": np.stack(qfim_history) if qfim_history else np.empty(
+            (0, count, count), dtype=np.float64,
+        ),
+        "gram_history": np.stack(gram_history) if gram_history else np.empty(
+            (0, 0, count), dtype=np.float64,
+        ),
+        "metric_update_steps": np.asarray(update_steps, dtype=np.int64),
+        "qfim_history_steps": np.asarray(qfim_steps, dtype=np.int64),
+        "metric_solve_spaces": np.asarray(solve_spaces, dtype="U6"),
+        "metric_retained_ranks": np.asarray(retained_ranks, dtype=np.int64),
+        "metric_update_count": np.asarray(len(update_steps), dtype=np.int64),
+        "metric_cache_bytes_peak": np.asarray(cache_bytes_peak, dtype=np.int64),
+        "memory_estimate_definition": np.asarray(
+            "metric_cache_bytes_peak: retained metric factor + Cholesky + singular values "
+            "(exact: QFIM + regularized QFIM); history_bytes: returned history arrays; "
+            "excludes temporary workspaces, Python/JAX/device allocations and process RSS"
+        ),
+        "compile_seconds": np.asarray(warmup["compile_seconds"], dtype=np.float64),
+        "warmup_seconds": np.asarray(warmup["warmup_seconds"], dtype=np.float64),
+        "optimization_seconds": np.asarray(optimization_seconds, dtype=np.float64),
+        "timing_definition": np.asarray(
+            "compile/warmup excluded from optimization and per-step timings; "
+            "metric includes density tangents and spectral algebra; "
+            "refresh gradient is contraction of current metric tangents; "
+            "other fast gradients use scalar-energy AD; "
+            "factorization includes optional SVD; exact dense factorization is included in solve; "
+            "elapsed includes state evaluation at each iterate"
+        ),
+    })
+    result["history_bytes"] = np.asarray(sum(
+        value.nbytes for key, value in result.items()
+        if key.endswith("_history") or key.endswith("_steps")
+    ), dtype=np.int64)
+    result["total_seconds"] = np.asarray(perf_counter() - total_started, dtype=np.float64)
     return result
+
+
+def reconstruct_qfim_history(result):
+    """Explicitly expand archived snapshots to one effective dense F per update.
+
+    This opt-in helper allocates O(steps*P**2) memory. For large runs, use
+    ``gram_history`` and ``metric_source_steps`` directly instead.
+    """
+    sources = np.asarray(result["metric_source_steps"], dtype=np.int64)
+    count = np.asarray(result["theta_history"]).shape[1]
+    if sources.size == 0:
+        return np.empty((0, count, count), dtype=np.float64)
+    gram_history = np.asarray(result["gram_history"])
+    if gram_history.shape[0]:
+        snapshots = {int(step): gram for step, gram in zip(
+            result["metric_update_steps"], gram_history,
+        )}
+        return np.stack([snapshots[int(step)].T @ snapshots[int(step)] for step in sources])
+    dense = {int(step): qfim for step, qfim in zip(
+        result["qfim_history_steps"], result["qfim_history"],
+    )}
+    if not dense:
+        raise ValueError("No metric snapshots were stored for this run.")
+    return np.stack([dense[int(step)] for step in sources])

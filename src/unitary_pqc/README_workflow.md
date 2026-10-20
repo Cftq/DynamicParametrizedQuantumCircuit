@@ -3,6 +3,7 @@
 ## 縮約状態の SLD-QFIM による複数層・複数試行 QNG
 
 compute の既定の stage は `qng` です。`--stage` を省略すると、設定されたすべての層数と試行IDの組合せを Quantum Natural Gradient で最適化します。
+`--solver` も省略すると、計量を20 stepごとに更新する近似 QNG（`cached_woodbury`）を使います。コマンドで QNG や近似方式を明示する必要はありません。
 現在の既定値は **層数 `1, 2, ..., 10, 12, 14, 16`、各層100試行、各試行100 step** です。
 各深さの角度は既存の回路順の `P = 60L` 要素です。試行ID（1始まり）、`--parameter-seed`、`--parameter-bank-dir` で共通バンクの初期値を選びます。
 同じ層数・試行ID・シード・バンクなら Reset-DPQC と初期値が一致し、同じ試行IDでは浅い回路の初期値が深い回路の先頭部分と一致します。
@@ -13,7 +14,7 @@ compute の既定の stage は `qng` です。`--stage` を省略すると、設
 python src/unitary_pqc/unitary_pqc_overparam_compute.py --h-param 0.1
 
 # 1・2・4層を各3試行（試行ID 1, 2, 3）で実行
-python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage qng --layers 1 2 4 --num-runs 3 --steps 100 --h-param 0.1 --device cpu
+python src/unitary_pqc/unitary_pqc_overparam_compute.py --layers 1 2 4 --num-runs 3 --steps 100 --h-param 0.1 --device cpu
 
 # 2層の試行ID 2だけを実行
 python src/unitary_pqc/unitary_pqc_overparam_compute.py --layers 2 --trial-id 2 --steps 100 --h-param 0.1 --learning-rate 0.01 --regularization 0.001
@@ -35,13 +36,19 @@ Python API の `run_unitary_pqc_qng_stage()` も、層数・試行ID・更新回
 
 QNG は q4 をトレースした q0, q1, q2, q3 の縮約密度行列 `(16, 16)` を使用します。
 計算基底では q0 が最上位で、Reset-DPQC と同じ出力系・基底順です。
-各試行・各stepで現在の角度から `rho`、全状態微分 `D_i = ∂rho/∂theta_i`、
+`--solver exact` では各試行・各stepで現在の角度から `rho`、全状態微分 `D_i = ∂rho/∂theta_i`、
 `b_i = Re Tr(H D_i)`、全パラメータの相関を含む `(P, P)` の SLD-QFIM `F` を再計算します。
 `h` を固定し、`(F + lambda I) v = b` を直接解いて `theta <- theta - eta v` で更新します。
 計量は SLD-QFIM そのもの（純粋状態では `F = 4 g_FS`）で、正則化前の `F` を記録します。
 試行間で `F` や勾配を平均・共有せず、各試行の完全な QFIM を使います。
 試行は順番に実行し、同じ深さではコンパイル済みの状態微分評価器を再利用します。
 各試行の履歴を保存してから大きな QFIM 履歴を解放するため、全試行の QFIM 履歴を同時には保持しません。
+
+既定は `--solver cached_woodbury --metric-refresh 20 --metric-rank none` です。
+実 Gram 行列 `F = A.T @ A` と Cholesky 分解を0, 20, 40, ... stepで更新し、
+勾配と角度は毎step更新します。`woodbury` は毎step更新、
+`cached_lowrank --metric-rank 64` などでは更新時のみ SVD 近似を使います。
+キャッシュは深さ・試行ごとに独立です。詳細は [QNG solver の説明](../common/docs/README_qng_solvers.md) を参照してください。
 
 既定値は `--steps 100`、`--learning-rate 0.01`、`--regularization 0.001`、
 `--tau-rho 1e-12`、`--negative-eigenvalue-tolerance 1e-12`、`--jvp-chunk 8` です。
@@ -50,15 +57,18 @@ QNG は q4 をトレースした q0, q1, q2, q3 の縮約密度行列 `(16, 16)`
 `--jvp-chunk` は状態微分の同時計算数を指定し、完全なQFIMのサイズは変わりません。
 数値精度は `float64` / `complex128`、`--device auto` は QNG では CPU を選びます。
 デバイス指定は JAX の状態・状態微分の計算に適用されます。固有分解、QFIM の組み立て、正則化付き線形求解は
-CPU 上の NumPy で行い、固有ベクトルや QFIM 自体は微分しません。
+CPU 上の NumPy/SciPy で行い、固有ベクトルや QFIM 自体は微分しません。
 
 各試行の `theta_history` は `(steps+1, P)`、
 `energy_history` は `(steps+1,)`、`gradient_history` と `direction_history` は `(steps, P)`、
-`qfim_history` は `(steps, P, P)`、`rho_eigenvalue_history` は `(steps+1, 16)` です。
+exact または `--store-qfim-history` 指定時の `qfim_history` は `(steps, P, P)`、`rho_eigenvalue_history` は `(steps+1, 16)` です。
 `steps+1` 点の配列は初期状態と最終更新後を含みます。1試行の QFIM 履歴の配列サイズは `8 * steps * (60L)^2` bytes です。
 全層・全試行の QFIM 履歴の非圧縮サイズは `8 * R * steps * sum_L((60L)^2)` bytes となります。試行を順次保存しても保存容量は試行数に比例します。
-現在の既定値（13深さ・各100試行・各100 step）では、QFIM 履歴だけでモデルごとに約263 GiB（282,528,000,000 bytes、圧縮前）になります。
-層数と試行IDをそれぞれ1つ選ぶ場合、既定の保存先は `figs/unitary_pqc/u3_cartan/h_<h>/numerical_results/qng/qng_L<L>_trial_<trial_id>.npz` です。
+全stepの密行列を明示保存する場合、13深さ・各100試行・各100 stepでは、QFIM 履歴だけでモデルごとに約263 GiB（圧縮前）になります。
+高速モードの既定保存は計量更新時の `gram_history` と `metric_source_steps` で、この密行列履歴を作りません。
+層数と試行IDをそれぞれ1つ選ぶ場合、exact の保存先は `figs/unitary_pqc/u3_cartan/h_<h>/numerical_results/qng/qng_L<L>_trial_<trial_id>.npz` です。
+高速モードでは `qng/` の下に `<solver>_refresh_<K>_rank_<fullまたはr>/` を挟みます。
+既定では `cached_woodbury_refresh_20_rank_full/` です。以下の集計パスも同じ solver 別ディレクトリ内です。
 計量の規約、出力量子ビット・基底順、パラメータ順、固定の `h`、初期値の由来、QNG 設定も保存します。
 
 複数の層数または試行を実行すると、`numerical_results/qng/qng_sweep_results.npz` に集計結果を保存し、
@@ -69,7 +79,7 @@ CPU 上の NumPy で行い、固有ベクトルや QFIM 自体は微分しませ
 `trial_archive_paths` は各試行の NPZ への相対パス `(K, R)`、`completed` は完了済みの組合せを示す真偽値 `(K, R)` です。
 集計ファイルを試行完了ごとに更新し、`status` に `running`・`failed`・`complete` を記録します。
 全試行の完了時には、試行間の平均と標準偏差 `energy_mean_history`・`energy_std_history` `(K, steps+1)` も保存します。
-完全な QFIM 履歴は個別ファイルに保存され、集計ファイルには重複して格納しません。
+QFIM または Gram の履歴は個別ファイルに保存され、集計ファイルには重複して格納しません。
 `--output <file.npz>` は1層・1試行ならその試行ファイル、複数実行なら集計ファイルの保存先です。
 複数実行で `--output /dir/experiment.npz` を指定すると、個別ファイルは `/dir/experiment_trials/qng_L<L>_trial_<trial_id>.npz` に保存します。
 集計ファイルの `trial_archive_paths` は、既定の保存先でもカスタム出力でも、集計ファイルから各試行ファイルへのサブディレクトリを含む相対パスになります。
@@ -245,7 +255,7 @@ Python からの `run_unitary_pqc_overparam()` は、CPU の同一プロセス�
 | ディレクトリ | 保存内容 |
 | --- | --- |
 | `numerical_results/energy/` | VQE のパラメータ・エネルギー履歴など |
-| `numerical_results/qng/` | QNG の各層・各試行の完全な QFIM と最適化履歴、集計結果 |
+| `numerical_results/qng/` | QNG の各層・各試行の QFIM または Gram と最適化履歴、solver別の集計結果 |
 | `numerical_results/qfim/` | QFIM のランダム点・最適化経路解析 |
 | `numerical_results/hs/` | Hilbert–Schmidt metric の解析 |
 | `numerical_results/hessian/` | Hessian の行列と集計結果 |

@@ -9,6 +9,12 @@ from pathlib import Path
 from common import config_overparam as cfg
 from common.runtime.qng_selection import resolve_qng_selection
 
+QNG_SOLVERS = ("exact", "woodbury", "cached_woodbury", "cached_lowrank")
+
+
+def _optional_rank(value: str):
+    return None if value.lower() in ("none", "full") else _positive_int(value)
+
 
 def _positive_int(value: str) -> int:
     parsed = int(value)
@@ -54,6 +60,24 @@ def add_qng_arguments(parser) -> None:
         help="Fixed diagonal shift lambda > 0 in F + lambda I (default: %(default)s).",
     )
     group.add_argument(
+        "--solver", choices=QNG_SOLVERS, default=cfg.QNG_SOLVER,
+        help="SLD-QNG solver (default: %(default)s).",
+    )
+    group.add_argument(
+        "--metric-refresh", type=_positive_int, default=str(cfg.QNG_METRIC_REFRESH),
+        help="Metric update interval for cached solvers; exact/woodbury always use 1 (default: %(default)s).",
+    )
+    group.add_argument(
+        "--metric-rank", type=_optional_rank,
+        default="none" if cfg.QNG_METRIC_RANK is None else str(cfg.QNG_METRIC_RANK),
+        help="Truncated SVD rank for cached_lowrank, or 'none' for full rank (default: %(default)s).",
+    )
+    group.add_argument(
+        "--store-qfim-history", action=argparse.BooleanOptionalAction,
+        default=cfg.QNG_STORE_QFIM_HISTORY,
+        help="Save dense F for every update; default: exact only, compact Gram snapshots otherwise.",
+    )
+    group.add_argument(
         "--tau-rho", type=_nonnegative_float, default=str(cfg.QNG_TAU_RHO),
         help="Include pairs only when p_a + p_b > tau_rho (default: %(default)s).",
     )
@@ -90,6 +114,10 @@ def add_qng_arguments(parser) -> None:
 def finalize_qng_arguments(parser, args):
     """Validate QNG selections before routing or initializing a backend."""
     try:
+        if args.solver not in QNG_SOLVERS:
+            raise ValueError(f"solver must be one of {QNG_SOLVERS}.")
+        if args.metric_rank is not None and args.solver != "cached_lowrank":
+            raise ValueError("metric_rank requires solver='cached_lowrank'.")
         args.layers, args.trial_ids = resolve_qng_selection(
             args.layers, num_runs=args.num_runs, trial_id=args.trial_id,
             trial_ids=args.trial_ids,
@@ -105,7 +133,7 @@ def finalize_qng_arguments(parser, args):
 _QNG_ARGUMENTS = (
     "layers", "steps", "learning_rate", "regularization", "tau_rho",
     "negative_eigenvalue_tolerance", "jvp_chunk", "num_runs", "trial_id",
-    "trial_ids", "output",
+    "trial_ids", "output", "solver", "metric_refresh", "metric_rank", "store_qfim_history",
 )
 
 
@@ -118,6 +146,14 @@ def qng_subprocess_arguments(args) -> list[str]:
     """Serialize the same QNG settings for an independently launched stage."""
     command = []
     for name, value in qng_stage_kwargs(args).items():
+        if name == "store_qfim_history":
+            if value is not None:
+                command.append("--store-qfim-history" if value else "--no-store-qfim-history")
+            continue
+        if name == "metric_rank" and value is None:
+            # Preserve an explicit --metric-rank none even if config requests SVD.
+            command.extend(["--metric-rank", "none"])
+            continue
         if value is not None:
             command.append("--" + name.replace("_", "-"))
             if name in ("layers", "trial_ids") and isinstance(value, (list, tuple)):

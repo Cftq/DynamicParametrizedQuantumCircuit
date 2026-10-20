@@ -56,6 +56,7 @@ Pythonから共通処理を読み込む場合も、新しい配置を指定し�
 
 ## 個別機能の説明
 
+- [QNG の Woodbury 求解・計量キャッシュ・低ランク近似](docs/README_qng_solvers.md)
 - [共通パラメータ点](docs/README_shared_parameters.md)
 - [最小記録エネルギーと成功確率](docs/README_best_energy.md)
 - [QFIM固有値の表示閾値](docs/README_qfim_eigenvalue_display.md)

@@ -6,7 +6,8 @@
 # ------------------------------------------------------------
 # Compute entry-point defaults and multi-depth/multi-trial QNG settings
 # ------------------------------------------------------------
-# Both compute launchers select QNG when --stage is omitted. An explicit
+# Both compute launchers select cached approximate QNG without --stage or
+# --solver flags (QNG_SOLVER / QNG_METRIC_REFRESH below). An explicit
 # --stage overrides these settings (analysis, all, vqe, qfim, hessian, qng).
 UNITARY_PQC_DEFAULT_STAGE = "qng"
 DPQC_RESET_DEFAULT_STAGE = "qng"
@@ -24,6 +25,14 @@ QNG_TRIAL_IDS = None
 QNG_TRIAL_ID = None
 QNG_LEARNING_RATE = 0.01
 QNG_REGULARIZATION = 0.001
+# The exact solver retains the legacy dense SLD-QFIM implementation.
+# Cached solvers update their metric at t = 0, K, 2K, ...; gradients remain current.
+QNG_SOLVER = "cached_woodbury"
+QNG_METRIC_REFRESH = 20
+QNG_METRIC_RANK = None  # Positive rank for cached_lowrank; None keeps every mode.
+# None saves dense histories for exact, compact Gram snapshots for fast solvers.
+# True restores dense qfim_history for consumers requiring the legacy array.
+QNG_STORE_QFIM_HISTORY = None
 QNG_TAU_RHO = 1e-12
 QNG_NEGATIVE_EIGENVALUE_TOLERANCE = 1e-12
 QNG_JVP_CHUNK = 8

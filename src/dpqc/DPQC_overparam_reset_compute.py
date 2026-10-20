@@ -3,6 +3,9 @@
 """Launch independent reset-DPQC numerical programs.
 
 The configured default stage is ``qng``: a reduced-state SLD-QNG depth/trial sweep.
+Without --stage or --solver, QNG uses cached_woodbury (metric refresh: 20).
+Use --solver exact
+for the legacy dense solver, or --solver cached_lowrank --metric-rank 64 for SVD.
 Use --stage analysis for only random-point QFIM and Hessian calculations.
 At each depth and trial ID, VQE starts and random QFIM/Hessian evaluation
 points share the same persisted layer parameters as Unitary-PQC. Increasing
