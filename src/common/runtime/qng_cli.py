@@ -10,6 +10,7 @@ from common import config_overparam as cfg
 from common.runtime.qng_selection import resolve_qng_selection
 
 QNG_SOLVERS = ("exact", "woodbury", "cached_woodbury", "cached_lowrank")
+QNG_HISTORY_MODES = ("compact", "full")
 
 
 def _optional_rank(value: str):
@@ -73,9 +74,18 @@ def add_qng_arguments(parser) -> None:
         help="Truncated SVD rank for cached_lowrank, or 'none' for full rank (default: %(default)s).",
     )
     group.add_argument(
+        "--history-mode", choices=QNG_HISTORY_MODES, default=cfg.QNG_HISTORY_MODE,
+        help="Saved histories: compact keeps scalar curves and parameter checkpoints; full keeps matrices/vectors (default: %(default)s).",
+    )
+    group.add_argument(
+        "--history-sample-every", type=_positive_int,
+        default=str(cfg.QNG_HISTORY_SAMPLE_EVERY),
+        help="Parameter checkpoint interval in compact mode; initial/final always saved (default: %(default)s).",
+    )
+    group.add_argument(
         "--store-qfim-history", action=argparse.BooleanOptionalAction,
         default=cfg.QNG_STORE_QFIM_HISTORY,
-        help="Save dense F for every update; default: exact only, compact Gram snapshots otherwise.",
+        help="Requires --history-mode full. Save dense F for every update; full-mode default: exact only, Gram snapshots otherwise.",
     )
     group.add_argument(
         "--tau-rho", type=_nonnegative_float, default=str(cfg.QNG_TAU_RHO),
@@ -118,6 +128,10 @@ def finalize_qng_arguments(parser, args):
             raise ValueError(f"solver must be one of {QNG_SOLVERS}.")
         if args.metric_rank is not None and args.solver != "cached_lowrank":
             raise ValueError("metric_rank requires solver='cached_lowrank'.")
+        if args.history_mode not in QNG_HISTORY_MODES:
+            raise ValueError(f"history_mode must be one of {QNG_HISTORY_MODES}.")
+        if args.history_mode == "compact" and args.store_qfim_history:
+            raise ValueError("--store-qfim-history requires --history-mode full.")
         args.layers, args.trial_ids = resolve_qng_selection(
             args.layers, num_runs=args.num_runs, trial_id=args.trial_id,
             trial_ids=args.trial_ids,
@@ -134,6 +148,7 @@ _QNG_ARGUMENTS = (
     "layers", "steps", "learning_rate", "regularization", "tau_rho",
     "negative_eigenvalue_tolerance", "jvp_chunk", "num_runs", "trial_id",
     "trial_ids", "output", "solver", "metric_refresh", "metric_rank", "store_qfim_history",
+    "history_mode", "history_sample_every",
 )
 
 

@@ -15,6 +15,8 @@ SLD-QFIM を `1/4` 倍するなどの規格化変更はありません。
 QNG_SOLVER = "cached_woodbury"
 QNG_METRIC_REFRESH = 20
 QNG_METRIC_RANK = None
+QNG_HISTORY_MODE = "compact"
+QNG_HISTORY_SAMPLE_EVERY = 1000
 QNG_STORE_QFIM_HISTORY = None
 ```
 
@@ -119,12 +121,18 @@ VQE/Adam 側の早期停止設定には変更しません。
 既定の exact 保存先は従来どおりです。高速 solver はその QNG ディレクトリの
 `<solver>_refresh_<K>_rank_<full|r>/` 以下に保存し、設定の異なる結果を分離します。
 明示的な `--output` は尊重し、同じファイルに異なる solver 設定を書き込もうとすると
-エラーにします。深さ・試行 sweep とその summary の構造は維持します。
+エラーにします。
 
-`QNG_STORE_QFIM_HISTORY=None` では exact は従来の `qfim_history`、高速 solver は
+既定の `QNG_HISTORY_MODE="compact"` は、全stepのエネルギーと小さな診断値、
+初期・最終・1000 stepごとのパラメータを保存します。保存stepは `theta_history_steps` で
+明示します。行列・勾配・更新方向の履歴は蓄積しません。summaryは層ごとの平均・標準偏差と
+個別試行へのパスを保存し、全試行の曲線を重複保持しません。詳しくは
+[軽量保存の説明](README_result_storage.md) を参照してください。
+
+`--history-mode full` と `QNG_STORE_QFIM_HISTORY=None` では exact は従来の `qfim_history`、高速 solver は
 更新時の `gram_history` と `metric_update_steps`、各ステップの `metric_source_steps`
 を保存します。高速 solver の `gram_history` は、低ランク時には打ち切り後の実効計量です。
-`qfim_history` を要求する既存の解析には `--store-qfim-history` を指定できますが、
+`qfim_history` を要求する既存の解析には `--history-mode full --store-qfim-history` を指定できますが、
 この設定では `steps × P × P` のメモリと保存領域が必要になります。
 
 新しい履歴には勾配、計量構築、分解、求解、ステップ別の秒数、経過時間、残差が含まれます。

@@ -74,15 +74,15 @@ def _add_stage_options(parser, *, training=False, analysis=False, qfim=False):
     if qfim:
         parser.add_argument(
             "--random-only", action="store_true",
-            help=("Compute random-point QFIM/HS only, without loading VQE results. "
-                  "Otherwise reuse saved VQE samples for optimization-path QFIM/HS."),
+            help=("Compute random-point QFIM only, without loading VQE results. "
+                  "Otherwise reuse saved VQE samples for optimization-path QFIM."),
         )
 
 
 def parse_stage_args(stage: str, argv=None):
     descriptions = {
         "vqe": "Train the Cartan Unitary-PQC and save optimization results only.",
-        "qfim": "Compute Cartan QFIM/HS without training or Hessian calculation.",
+        "qfim": "Compute Cartan QFIM without training.",
         "hessian": "Compute Cartan Hessians independently of VQE and QFIM.",
         "qng": "Optimize Cartan depths and trials with the reduced-state SLD-QFIM.",
     }
@@ -111,10 +111,10 @@ def parse_compute_args(argv=None):
     _add_stage_options(parser, training=True, analysis=True, qfim=True)
     add_qng_arguments(parser)
     parser.add_argument(
-        "--stage", choices=("analysis", "all", "vqe", "qfim", "hessian", "qng"),
+        "--stage", choices=("analysis", "all", "vqe", "qfim", "qng"),
         default=cfg.UNITARY_PQC_DEFAULT_STAGE,
-        help=("Stage (default: %(default)s); analysis: QFIM/HS then Hessian; "
-              "all: include VQE training; qng: reduced-state SLD-QFIM depth/trial sweep."),
+        help=("Stage (default: %(default)s); analysis: QFIM only; "
+              "all: VQE then QFIM; qng: reduced-state SLD-QFIM depth/trial sweep."),
     )
     args = parser.parse_args(argv)
     args.h_param = _resolve_h_param(args.h_param)

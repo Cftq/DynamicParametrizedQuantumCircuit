@@ -404,7 +404,7 @@ def visualize_hessian_results(
         lower_bound_zero=False,
         empty_message="Condition number undefined\n(no active Hessian eigenvalues)",
     )
-    if result["hessian_by_layer"]:
+    if result["eigenvalues_by_layer"]:
         from common.analysis.hessian.hessian_curvature import save_hessian_curvature_figures
         from common.analysis.hessian.hessian_plot import save_hessian_statistic_figures
 
@@ -419,6 +419,7 @@ def visualize_hessian_results(
             h_param=expected_h_param,
             figures_dir=figures_dir,
             eigenvalues_by_layer=result["eigenvalues_by_layer"],
+            matrix_statistics_by_layer=result.get("matrix_statistics_by_layer"),
         )
         _save_hessian_spectrum(
             result, figures_dir=figures_dir,
@@ -428,7 +429,7 @@ def visualize_hessian_results(
         print(
             "Skipping spectrum-dependent Hessian statistics and curvature figures: "
             f"{result['path']} contains only legacy rank/condition summaries. "
-            "Re-run the Hessian compute stage to save full matrices; "
+            "Re-run the Hessian compute stage to save spectra and entrywise sums; "
             "these quantities cannot be recovered from rank/condition summaries.",
             flush=True,
         )
@@ -441,7 +442,7 @@ def visualize_hessian_results(
 
 
 def run_hessian_workflow(args):
-    """Compute/reuse Hessian matrices and derive the summary plots."""
+    """Compute/reuse Hessian spectra and entrywise sums for the summary plots."""
     results_dir, figures_dir = _resolve_hessian_paths(args)
     if not args.reuse_hessian_results:
         command = [
@@ -4088,28 +4089,6 @@ def run_saved_visualization(args):
 
     if args.with_hessian:
         run_hessian_workflow(args)
-    else:
-        # Ordinary visualization only reads saved Hessians. Explicit Hessian
-        # workflow flags retain their existing compute/reuse behavior.
-        _saved_hessian_dir, _saved_hessian_figures_dir = _resolve_hessian_paths(args)
-        if (_saved_hessian_dir / "hessian_random_points.npz").is_file():
-            visualize_hessian_results(
-                _saved_hessian_dir,
-                _saved_hessian_figures_dir,
-                expected_h_param=float(args.h_param),
-                layers=args.hessian_layers,
-                expected_output_family=str(args.output_family),
-                rank_threshold=args.hessian_rank_threshold,
-                spectrum_layers=args.hessian_spectrum_layers,
-                spectrum_bins=args.hessian_spectrum_bins,
-            )
-        else:
-            print(
-                "VQE/QFIM visualization complete. No optional saved "
-                f"random-point Hessian results for {output_family} "
-                f"in {_saved_hessian_dir}.",
-                flush=True,
-            )
 
     print(f"Visualized Hamiltonian parameter h: {h_param}")
     print(f"Saved figures to: {save_dir}")

@@ -2,8 +2,8 @@
 # coding: utf-8
 """Reset-DPQC signed Hessians at persisted, shared parameter points.
 
-This reset-specific runtime preserves the chunked Hessian kernels and archive
-format. All random evaluations read the same bank as VQE and QFIM.
+This reset-specific runtime uses chunked Hessian kernels and stores spectra
+plus entrywise sums. Random evaluations read the same bank as VQE and QFIM.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ DEFAULT_NUM_SAMPLES = int(cfg.NUM_QFIM_SAMPLES)
 DEFAULT_SEED_BASE = resolve_parameter_seed()
 DEFAULT_HVP_CHUNK_SIZE = 8
 HESSIAN_METHOD = "chunked_forward_over_reverse_hvp"
-RESET_SCHEMA_VERSION = 3
+RESET_SCHEMA_VERSION = 4
 
 
 def _finite_float(value: str) -> float:
@@ -583,7 +583,10 @@ def run_hessian_analysis(
     hvp_chunk_size: int = DEFAULT_HVP_CHUNK_SIZE,
     output_family: str = OUTPUT_FAMILY_RESET,
 ) -> dict[str, Path]:
-    """Save random-point Hessian matrices and theta samples in one NPZ."""
+    """Save signed spectra and entrywise sums, reducing each Hessian in turn."""
+    from common.analysis.hessian.hessian_storage import (
+        MATRIX_STATISTIC_NAMES, summarize_hessian_matrices,
+    )
 
     h_param = float(h_param)
     if not math.isfinite(h_param):
@@ -629,14 +632,12 @@ def run_hessian_analysis(
             "signed energy Hessian d2E / (dtheta_i dtheta_j), "
             "symmetrized as (H + H.T) / 2"
         ),
-        "hessian_axes": np.asarray(
-            ["sample", "theta_row", "theta_column"]
-        ),
-        "theta_axes": np.asarray(["sample", "parameter"]),
+        "storage_mode": np.asarray("spectrum_and_entrywise_sums"),
+        "eigenvalue_axes": np.asarray(["sample", "eigenvalue"]),
         "parameter_ordering": np.asarray(
             "layer-major; within each layer, blocks follow block_wire_pairs "
             "with unitary_block_parameter_order, then channel_parameter_order; "
-            "Hessian rows and columns follow the corresponding saved theta"
+            "Hessian rows and columns follow the shared parameter bank"
         ),
         "block_wire_pairs": np.asarray(LAYER_PAIRS, dtype=NP_INT_DTYPE),
         "unitary_block_parameter_order": np.asarray(
@@ -679,10 +680,11 @@ def run_hessian_analysis(
         hessian_vector_chunk_function = make_hessian_vector_chunk_function(
             energy_function
         )
-        hessian_samples = np.empty(
-            (num_samples, n_params, n_params),
-            dtype=NP_REAL_DTYPE,
-        )
+        eigenvalues = np.empty((num_samples, n_params), dtype=NP_REAL_DTYPE)
+        matrix_statistics = {
+            name: np.empty(num_samples, dtype=NP_REAL_DTYPE)
+            for name in MATRIX_STATISTIC_NAMES
+        }
 
         print(
             f"[{layer_number}/{len(selected_layers)}] L={layer}: "
@@ -700,9 +702,13 @@ def run_hessian_analysis(
                 raise FloatingPointError(
                     f"Non-finite Hessian at L={layer}, sample={sample_index}."
                 )
-            hessian_samples[sample_index] = 0.5 * (
+            matrix = 0.5 * (
                 raw_hessian + raw_hessian.T
             )
+            eigenvalues[sample_index] = np.linalg.eigvalsh(matrix)
+            for name, value in summarize_hessian_matrices(matrix).items():
+                matrix_statistics[name][sample_index] = value
+            del raw_hessian, matrix
 
             completed = sample_index + 1
             if completed == num_samples or completed % progress_interval == 0:
@@ -711,11 +717,9 @@ def run_hessian_analysis(
                     flush=True,
                 )
 
-        arrays[f"L{layer}_hessian"] = hessian_samples
-        arrays[f"L{layer}_theta"] = np.asarray(
-            jax.device_get(theta_samples),
-            dtype=NP_REAL_DTYPE,
-        )
+        arrays[f"L{layer}_eigvals"] = eigenvalues
+        for name, values in matrix_statistics.items():
+            arrays[f"L{layer}_{name}"] = values
 
         del theta_samples
         del energy_function
@@ -725,7 +729,7 @@ def run_hessian_analysis(
 
     _atomic_savez(output_path, **arrays)
     print(
-        f"Saved random-point Hessian matrices and parameters to: {output_path}",
+        f"Saved compact random-point Hessian spectra and statistics to: {output_path}",
         flush=True,
     )
     return {"random_points": output_path}

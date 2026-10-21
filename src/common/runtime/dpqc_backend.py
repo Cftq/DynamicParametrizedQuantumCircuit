@@ -76,7 +76,7 @@ def add_device_argument(parser: argparse.ArgumentParser):
         default=_device_name(),
         help=(
             "JAX device: auto uses GPU when available for VQE and CPU for "
-            "QFIM/Hessian/QNG; cpu/gpu explicitly select one device for all "
+            "QFIM/QNG; cpu/gpu explicitly select one device for all "
             "requested stages (default: DPQC_DEVICE environment variable, "
             "otherwise auto)."
         ),

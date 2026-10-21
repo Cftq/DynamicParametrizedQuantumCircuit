@@ -17,7 +17,7 @@ def test_default_archive_preserves_trial_metric_and_stage_compatibility(
     bank_path = tmp_path / "shared_bank"
     h_param, eta, regularization = 0.25, 0.02, 0.03
     path = qng_stage.run_qng_stage(
-        circuit, layers=1, steps=1, learning_rate=eta, solver="exact",
+        circuit, layers=1, steps=1, learning_rate=eta, solver="exact", history_mode="full",
         regularization=regularization, h_param=h_param, trial_id=2,
         parameter_seed=31, parameter_bank_dir=bank_path, device="cpu",
         tau_rho=1e-11, negative_eigenvalue_tolerance=1e-10, jvp_chunk=7,

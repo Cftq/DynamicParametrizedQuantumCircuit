@@ -1,4 +1,4 @@
-"""Energy-width-normalized curvature diagnostics from saved Hessian matrices.
+"""Energy-width-normalized curvature diagnostics from compact or raw Hessians.
 
 All four metrics use the entire signed spectrum, without a rank threshold.
 The numerical routines require only NumPy; Matplotlib is imported for plotting.
@@ -192,6 +192,40 @@ def _statistics(values):
     return (np.mean(finite), sem, np.min(finite), np.max(finite), finite.size)
 
 
+def curvature_metrics_from_statistics(eigenvalues, matrix_statistics, energy_width):
+    """Recover every curvature metric from a signed spectrum and entry sums."""
+    width = _positive_width(energy_width)
+    spectrum = np.asarray(eigenvalues)
+    if (
+        spectrum.ndim != 2 or 0 in spectrum.shape
+        or not np.issubdtype(spectrum.dtype, np.number)
+        or np.iscomplexobj(spectrum) or not np.all(np.isfinite(spectrum))
+    ):
+        raise ValueError("Raw Hessian eigenvalues must have shape (samples, P).")
+    result = {}
+    for name in ("diagonal_square_sum", "curvature_square_sum"):
+        values = np.asarray(matrix_statistics[name], dtype=np.float64)
+        if values.shape != (len(spectrum),) or not np.all(np.isfinite(values)) or np.any(values < 0):
+            raise ValueError(f"Invalid Hessian {name} samples.")
+        result[name] = values / width / width
+    scales = np.max(np.abs(spectrum), axis=1)
+    nonzero = scales > 0.0
+    scaled = spectrum / np.where(nonzero, scales, 1.0)[:, None]
+    squared = np.square(scaled)
+    second_moment = np.sum(squared, axis=1)
+    fourth_moment = np.sum(np.square(squared), axis=1)
+    effective_rank = np.full(len(spectrum), np.nan)
+    negative_fraction = np.full(len(spectrum), np.nan)
+    np.divide(second_moment**2, fourth_moment, out=effective_rank, where=nonzero)
+    np.divide(
+        np.sum(np.where(scaled < 0.0, squared, 0.0), axis=1), second_moment,
+        out=negative_fraction, where=nonzero,
+    )
+    result["curvature_effective_rank"] = effective_rank
+    result["negative_curvature_fraction"] = negative_fraction
+    return result
+
+
 def save_hessian_curvature_figures(
     hessians_by_layer,
     *,
@@ -199,6 +233,7 @@ def save_hessian_curvature_figures(
     figures_dir,
     hamiltonian_matrix=None,
     eigenvalues_by_layer=None,
+    matrix_statistics_by_layer=None,
 ):
     """Save three layerwise PDFs and sampled values for all four metrics.
 
@@ -208,9 +243,12 @@ def save_hessian_curvature_figures(
     """
     import matplotlib.pyplot as plt
 
-    if not hessians_by_layer:
-        raise ValueError("Raw Hessian matrices are required for curvature figures.")
-    layers = sorted(hessians_by_layer)
+    compact = bool(matrix_statistics_by_layer)
+    if not hessians_by_layer and not compact:
+        raise ValueError("Hessian matrices or compact statistics are required for curvature figures.")
+    if compact and not eigenvalues_by_layer:
+        raise ValueError("Signed Hessian spectra are required with compact statistics.")
+    layers = sorted(matrix_statistics_by_layer if compact else hessians_by_layer)
     if any(not isinstance(layer, (int, np.integer)) or layer < 1 for layer in layers):
         raise ValueError("Hessian layer keys must be positive integers.")
     h_param = float(h_param)
@@ -222,7 +260,9 @@ def save_hessian_curvature_figures(
         else energy_width_from_hamiltonian(hamiltonian_matrix)
     )
     metrics_by_layer = {
-        layer: curvature_metrics(
+        layer: curvature_metrics_from_statistics(
+            eigenvalues_by_layer[layer], matrix_statistics_by_layer[layer], width,
+        ) if compact else curvature_metrics(
             hessians_by_layer[layer], width,
             eigenvalues=(
                 None if eigenvalues_by_layer is None
@@ -237,8 +277,14 @@ def save_hessian_curvature_figures(
         "h_param": np.asarray(h_param),
         "energy_width": np.asarray(width),
         "layers": np.asarray(layers, dtype=np.int64),
-        "parameter_counts": np.asarray([np.shape(hessians_by_layer[L])[1] for L in layers]),
-        "sample_counts": np.asarray([np.shape(hessians_by_layer[L])[0] for L in layers]),
+        "parameter_counts": np.asarray([
+            np.shape(eigenvalues_by_layer[L] if compact else hessians_by_layer[L])[1]
+            for L in layers
+        ]),
+        "sample_counts": np.asarray([
+            np.shape(eigenvalues_by_layer[L] if compact else hessians_by_layer[L])[0]
+            for L in layers
+        ]),
         "normalization": np.asarray("raw energy Hessian / (lambda_max(H_S) - lambda_min(H_S))"),
         "spectrum_policy": np.asarray("full signed spectrum; no eigenvalue threshold"),
         "zero_curvature_policy": np.asarray("D=S=0; r_curv and nu_minus are NaN"),

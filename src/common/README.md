@@ -25,7 +25,8 @@ QFIM固有値の表示補助は `plot.py`、子プロセスの異常終了表示
 ## 通常の実行
 
 以下はプロジェクト直下からの例です。従来の入口は同じです。
-`--stage all` は最適化の後にQFIM・HS・Hessianを計算します。
+`--stage all` はVQE最適化の後にQFIMを計算します。`--stage analysis` はQFIMのみを計算します。
+通常の学習・解析・描画ではHS・Hessianを計算しません。
 
 ```powershell
 python src/unitary_pqc/unitary_pqc_overparam_compute.py --h-param 0.1 --stage all

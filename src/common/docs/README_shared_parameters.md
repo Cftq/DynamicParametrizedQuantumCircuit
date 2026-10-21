@@ -1,7 +1,7 @@
 # 共通パラメータ点
 
 各層数 `L`・試行IDについて、Unitary-PQC と Reset-DPQC は VQE の初期値を
-同じパラメータバンクから読み込みます。ランダム点の QFIM・HS・Hessian も
+同じパラメータバンクから読み込みます。ランダム点の QFIM も
 その試行の VQE 初期値と完全に同じパラメータで評価します。
 比較の対応は層数・試行IDで決まり、異なる `h` の結果を読み込んで揃える処理はありません。
 
@@ -12,7 +12,7 @@ python src/dpqc/DPQC_overparam_reset_compute.py --stage all --parameter-seed 42
 python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage all --parameter-seed 42
 ```
 
-各 `*_vqe.py`、`*_qfim.py`、`*_hessian.py` を別々に実行しても、同じシードなら
+各 `*_vqe.py`、`*_qfim.py` を別々に実行しても、同じシードなら
 同じ点を読み込みます。`--seed-base` は `--parameter-seed` の別名です。
 省略時は `config_overparam.py` の `PARAMETER_SEED`（初期設定は `0`）を使います。
 従来の `VQE_SEED_BASE`、`QFIM_SAMPLE_SEED_BASE`、
@@ -24,7 +24,7 @@ python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage all --parameter-
 
 既定の保存先は、作業ディレクトリによらずプロジェクト直下の
 `figs/shared_parameters/u3_cartan/seed_<seed>/` です。
-両回路の VQE・QFIM・HS・Hessian で共有します。
+両回路の VQE・QFIM で共有します。
 `h` は生成規則に含まれないため、同じシード・層数・試行IDなら `h` を変えても同じ点です。
 別の保存先には `--parameter-bank-dir <directory>` を指定できます。
 指定したディレクトリに異なるシード・パラメータ数・生成規則のバンクがある場合は
@@ -51,9 +51,10 @@ python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage all --parameter-
 
 各結果アーカイブにも `trial_ids`、`parameter_seed`、`parameter_generation_rule`、
 `parameter_bank_id`、`parameter_bank_dir` などの出自情報を保存します。
-VQE には `L<L>_theta_initial`、ランダム点解析には `L<L>_theta` を保存します。
+VQE には `L<L>_theta_initial` を保存します。ランダム点解析はパラメータの重複保存を省き、
+上記メタデータと共有バンクから評価点を再取得します。
 旧方式で作成済みの結果は自動変換しません。新しい対応関係で比較する結果は、
-同じシードで VQE・QFIM・Hessian を再計算してください。
+同じシードで VQE・QFIM を再計算してください。
 
 ## Python からの読み込み・確認
 
@@ -75,6 +76,6 @@ bank.verify(batch, 5, trial_ids=[6, 2])
 ```
 
 最適化開始後は全ての学習対象パラメータを通常どおり更新します。
-最適化経路上の QFIM・Hessian は、保存された各時点のパラメータで評価します。
+最適化経路上の QFIM は、保存された各時点のパラメータで評価します。
 共通初期値に置き換える処理はありません。
 追加層の角度もランダムなので、異なる深さで初期出力状態が一致するとは限りません。

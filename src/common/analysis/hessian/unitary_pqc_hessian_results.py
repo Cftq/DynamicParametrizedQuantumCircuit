@@ -1,7 +1,7 @@
 """Read U3-Cartan Hessians without initializing the quantum simulator.
 
-Schema 1 originally held rank/condition summaries and now optionally includes
-the raw signed matrices. Those matrices allow spectral plots and changing the
+Schema 2 holds signed spectra and entrywise sums. Schema 1 held rank/condition
+summaries and optionally raw signed matrices. Spectra support changing the
 analysis threshold without repeating any circuit calculations.
 """
 
@@ -12,6 +12,9 @@ from pathlib import Path
 import numpy as np
 
 from common.analysis.hessian.hessian_curvature import load_optional_hessian_matrices
+from common.analysis.hessian.hessian_storage import (
+    load_compact_hessian_layer, rank_and_condition, summarize_hessian_matrices,
+)
 
 
 RESULT_NAME = "hessian_random_points.npz"
@@ -126,12 +129,14 @@ def load_unitary_hessian_result(
 
     Optional expected layers/sample count/seed verify correspondence with a
     loaded QFIM archive. Layer order is normalized, but the layer sets must
-    match exactly. Raw matrices are diagonalized once per layer; their signed
-    eigenvalues are retained for reuse by all figures. Rank counts absolute
+    match exactly. Compact spectra are read directly; legacy raw matrices are
+    diagonalized once per layer and reused by all figures. Rank counts absolute
     eigenvalues >= the requested threshold; condition is the largest/smallest
     active magnitude, or NaN for rank zero. Legacy summary-only archives can
     be loaded only at their saved threshold and return empty matrix/spectrum
-    mappings. The saved summaries are validated before deriving new metrics.
+    mappings. Legacy saved summaries are validated before deriving new metrics.
+    Compact archives expose entrywise sums in matrix_statistics_by_layer and
+    leave hessian_by_layer empty.
     """
     threshold = _finite_real(rank_threshold, "rank_threshold", positive=True)
     expected_h = _finite_real(expected_h_param, "expected_h_param")
@@ -148,8 +153,8 @@ def load_unitary_hessian_result(
         if missing:
             raise KeyError(f"Hessian archive {path} is missing: {', '.join(missing)}.")
         schema = _integer(archive["schema_version"], "schema_version")
-        if schema != 1:
-            raise ValueError(f"Unsupported Hessian schema_version {schema}; expected 1.")
+        if schema not in (1, 2):
+            raise ValueError(f"Unsupported Hessian schema_version {schema}; expected 1 or 2.")
         for key, expected in (
             ("analysis_kind", "random_points"),
             ("ansatz", OUTPUT_FAMILY),
@@ -187,37 +192,43 @@ def load_unitary_hessian_result(
         saved_threshold = _finite_real(
             archive["hessian_rank_threshold"], "hessian_rank_threshold", positive=True,
         )
-        rank_by_layer, condition_by_layer = _saved_summaries(archive, layers, num_samples)
-        hessian_by_layer = load_optional_hessian_matrices(
-            archive, layers, num_samples, PARAMETERS_PER_LAYER,
-        )
+        eigenvalues_by_layer, matrix_statistics_by_layer = {}, {}
+        if schema == 2:
+            rank_by_layer, condition_by_layer, hessian_by_layer = {}, {}, {}
+            for layer in layers:
+                eigenvalues, statistics = load_compact_hessian_layer(
+                    archive, layer, num_samples, PARAMETERS_PER_LAYER * layer,
+                )
+                eigenvalues_by_layer[layer] = eigenvalues
+                matrix_statistics_by_layer[layer] = statistics
+        else:
+            rank_by_layer, condition_by_layer = _saved_summaries(archive, layers, num_samples)
+            hessian_by_layer = load_optional_hessian_matrices(
+                archive, layers, num_samples, PARAMETERS_PER_LAYER,
+            )
 
-    eigenvalues_by_layer = {}
-    if not hessian_by_layer and threshold != saved_threshold:
+    if not hessian_by_layer and not eigenvalues_by_layer and threshold != saved_threshold:
         raise ValueError(
             "Legacy Hessian archive contains only rank/condition summaries at "
             f"threshold {saved_threshold:g}. Recompute with "
-            "unitary_pqc_overparam_hessian.py to save raw matrices "
+            "unitary_pqc_overparam_hessian.py to save the signed spectrum "
             "before changing the analysis threshold."
         )
     for layer, matrices in hessian_by_layer.items():
         eigenvalues = np.linalg.eigvalsh(matrices)
         if not np.all(np.isfinite(eigenvalues)):
             raise FloatingPointError(f"Non-finite Hessian eigenvalues at L={layer}.")
-        absolute = np.abs(eigenvalues)
-        active = absolute >= threshold
-        ranks = np.count_nonzero(active, axis=1)
-        largest = np.max(np.where(active, absolute, 0.0), axis=1)
-        smallest = np.min(np.where(active, absolute, np.inf), axis=1)
-        conditions = np.full(num_samples, np.nan)
-        np.divide(largest, smallest, out=conditions, where=ranks > 0)
-        rank_by_layer[layer] = ranks
-        condition_by_layer[layer] = conditions
         eigenvalues_by_layer[layer] = eigenvalues
+        matrix_statistics_by_layer[layer] = summarize_hessian_matrices(matrices)
+    for layer, eigenvalues in eigenvalues_by_layer.items():
+        rank_by_layer[layer], condition_by_layer[layer] = rank_and_condition(
+            eigenvalues, threshold,
+        )
 
     return {
         "path": path, "output_family": OUTPUT_FAMILY, "layers": layers,
         "num_samples": num_samples, "seed_base": seed_base, "threshold": threshold,
         "rank_by_layer": rank_by_layer, "condition_by_layer": condition_by_layer,
         "hessian_by_layer": hessian_by_layer, "eigenvalues_by_layer": eigenvalues_by_layer,
+        "matrix_statistics_by_layer": matrix_statistics_by_layer,
     }

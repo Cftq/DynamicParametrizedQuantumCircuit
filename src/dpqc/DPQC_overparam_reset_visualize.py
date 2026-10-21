@@ -1,150 +1,32 @@
 #!/usr/bin/env python
 # coding: utf-8
-"""Visualize saved fixed-Rx(pi) reset-DPQC results.
+"""Visualize saved fixed-Rx(pi) reset-DPQC VQE and QFIM results.
 
-The current pair blocks use independent local RY-RZ-RY rotations before and
-after RXX-RYY-RZZ (60 angles per layer). Model metadata rejects results from
-the former 12-angle circuit; recompute those results with the current model.
+The default workflow reads saved VQE and random-point QFIM archives and
+renders QFIM optimization-path ranks when available. It does not compute,
+load, or render Hessian or HS data. The current Cartan model has 60 angles
+per layer and rejects results from the former 12-angle circuit.
 
-Run ``DPQC_overparam_reset_vqe.py`` once for training results and use
-``DPQC_overparam_reset_compute.py`` for the independent QFIM/Hessian analyses,
-from the project directory that should contain the ``figs`` output tree.
-Existing training results can be reused; visualization never runs VQE.
-Figures are grouped under ``figures/energy``, ``figures/hessian``,
-``figures/hs`` (reserved), and ``figures/qfim``.
-The QFIM log10 histogram plots the arithmetic mean of unit-area trial
-densities on common bins, using all saved trials (default: 100), without
-dividing by the peak. An empty active trial makes its layer density undefined.
-Normal visualization also writes ``figures/energy/energy_error_history_logstat.pdf``
-with the same lognormal error center and shaded band as Unitary-PQC, using
-all saved VQE iterations and the shared DPQC plotting implementation.
-Early-stopped runs retain their terminal values on the common history grid;
-the history axes identify this policy. ``vqe_stopping_steps.pdf`` and its
-statistics archive report actual update counts and the number of early stops.
-Use ``--convergence-only`` to plot first-passage step statistics from saved
-VQE histories alone. Thresholds default to 1e-2, 1e-4, and 1e-6; repeat
-``--convergence-tolerance`` to select other absolute energy-error thresholds.
-Use ``--loss-heatmap-only`` for step-versus-layer heatmaps of the arithmetic
-mean energy and mean absolute energy error across trials. These heatmaps are
-saved as PNG and included in normal visualization; the saved-only mode needs no QFIM,
-Hessian, or quantum runtime.
-The shared visualizer renders ``success_probability_multiple_tolerances.pdf``
-at final energy-error tolerances 1e-3 through 1e-10 using saved energies.
-Gap-normalized errors use a beeswarm plot; normalized success rates at the
-same eight tolerances 1e-3 through 1e-10 are saved as a separate figure.
-Use ``--qfim-logdet-only`` to render mean log det(I + kappa F) versus layers
-from saved random-point QFIM spectra, with no training, QFIM, or Hessian
-calculation. ``--qfim-logdet-kappa`` selects a positive kappa (default: 1).
+Use --qfim-spectrum-only for log-eigenvalue variance, minimum positive
+eigenvalues, and mean-density/pooled histograms from saved QFIM eigenvalues.
+Use --qfim-logdet-only for mean log det(I + kappa F).
+These QFIM-only modes require no VQE results or quantum runtime.
+Use --loss-heatmap-only, --convergence-only, or --gap-normalized-only for
+saved VQE energy diagnostics. Normal plotting never runs training.
 
-Use ``--qfim-spectrum-only`` for three diagnostics from saved random-point
-QFIM eigenvalues, without a quantum runtime: natural-log eigenvalue population
-variance per sample, minimum positive eigenvalue (log y-axis), and overlaid
-histograms of log10 eigenvalues. All use the existing strict cutoff
-``lambda > QFIM_EFFECTIVE_RANK_THRESHOLD``. The first two show mean/SEM and
-minimum/maximum across samples; samples with no active eigenvalues are NaN.
-Histograms use common bins and unit-area densities per sample. Lines show
-the equally weighted sample mean without peak normalization or SD shading.
-An empty active trial makes its layer density undefined; singleton SD is zero.
-Sample densities and SDs (ddof=1) are saved in the NPZ.
-A separate pooled histogram sums counts across all saved samples per layer,
-uses the same bins and its own peak normalization, and has no SD band.
-It is saved as ``qfim_log10_histogram_pooled_random_points_<keep>.pdf``.
-Use ``--qfim-spectrum-layers 2,7`` to
-select histogram depths (default: all saved layers) and ``--qfim-spectrum-bins``
-for the number of bins (default: 50). Outputs are in ``figures/qfim/spectrum``;
-normal visualization also includes these figures. The spectrum-only mode
-accepts ``--qfim-spectrum-results-dir`` for the directory containing the two
-QFIM archives and ``--qfim-spectrum-figures-dir`` for an output directory.
-Matching ``reset_model_metadata.json`` must be in the input directory or an
-ancestor directory; saved VQE and Hessian results are not required.
-
-Hessian spectra have the same four diagnostics under ``figures/hessian/spectrum``:
-natural-log magnitude variance, minimum active magnitude, and log10-magnitude
-histograms with sample mean/SD and pooled counts. Negative eigenvalues contribute
-through their absolute values, using ``abs(lambda) > hessian_rank_threshold``.
-Normal Hessian visualization includes these figures and their statistics NPZ.
-Use ``--hessian-spectrum-only`` to render them from saved Hessian matrices without
-VQE, QFIM, or Hessian recalculation. ``--hessian-spectrum-layers`` selects histogram
-depths, and ``--hessian-spectrum-bins`` sets the bin count (default: 50).
-``--hessian-results-dir`` overrides the input archive directory, and outputs go
-in ``spectrum/`` under ``--hessian-figures-dir`` when provided.
-
-Use ``--gap-normalized-only`` to render only the final gap-normalized energy
-error and success probability from saved energies, without QFIM or Hessian
-analysis. This mode does not require their archives.
-This entry point then renders the
-saved VQE, random-point QFIM, and random-point Hessian results below
-``figs/dpqc_reset/u3_cartan/h_<h_param>`` without recomputing them. Hessian figures are
-saved under ``figures/hessian`` (override with ``--hessian-figures-dir``).
-QFIM-style Hessian figures include rank, condition number,
-absolute spectral sum, signed trace, Shannon entropy, matrix
-absolute-entry sum, threshold-count overlays, and per-layer spectra. Scalar
-figures show the layerwise minimum, maximum, and mean with SEM. Explicit
-``--hessian-only`` or ``--with-hessian`` requests compute fresh Hessian samples
-unless ``--reuse-hessian-results`` is also supplied.
-Rank and condition numbers are computed from saved Hessian matrices at plot
-time. Use ``--hessian-rank-threshold`` to change their active absolute-spectrum
-threshold without rerunning the Hessian calculation. Reset Hessian archives
-must use schema 3 for the current 60-angle layer.
-Participation rank uses ``abs(lambda) > threshold``; rank, absolute spectral
-sum, and entropy use ``abs(lambda) >= threshold``. Entropy normalizes those
-absolute eigenvalues (nats). A zero active spectrum gives zero participation
-rank and entropy. The signed trace uses all eigenvalues without a cutoff.
-Signed spectra use a symmetric log scale; absolute spectra use a log scale.
-These energy-Hessian figures have no QFIM retained-subsystem duplication.
-The sampled statistics and their definitions are also saved in
-``hessian_statistics_random_points.npz`` under the figure directory.
-Saved matrices also produce three energy-width-normalized curvature figures:
-diagonal square sum D, total square sum S, and negative-curvature square
-fraction nu_minus. These use the full signed spectrum without the Hessian
-rank threshold. Zero matrices give D=S=0 and undefined (NaN) nu_minus.
-Hessian participation and curvature effective ranks are saved as numerical
-statistics. The shared QFIM figures include Trace figures computed as
-``sum(lambda[lambda >= 1e-12])`` and spectral Shannon entropy figures computed
-as ``-sum(p * log(p))`` in nats from those same saved eigenvalues.  Here the
-probabilities normalize the active spectrum ``lambda >= 1e-12``; a zero active
-trace gives entropy zero.  Threshold QFIM rank is computed directly from the
-saved spectra as ``count(lambda >= 1e-12)``.  For each retained subsystem, the
-random-parameter figures use the number of layers on the x-axis.  The
-threshold-rank, Trace, and Shannon-entropy figures show their
-means with SEM error bars together with explicit minimum and maximum curves.
-Optimization-path effective rank is neither computed nor rendered. Normal
-visualization additionally renders cached optimization-path QFIM and Hessian
-threshold ranks versus layers: separate saved-checkpoint curves and pooled
-mean/SEM/minimum/maximum. These use a fixed inclusive 1e-12 cutoff (absolute
-eigenvalues for the Hessian). The legacy skip-optimization-path-QFIM flag
-does not disable these saved-rank figures. Missing rank archives and caches
-from a different VQE history are skipped with a warning in normal mode;
-corrupt or incomplete data remain errors. Skipped path figures are not updated.
-Use ``--optimization-path-rank-only`` to render only these figures without
-training, QFIM/Hessian calculation, or a quantum runtime. This strict mode
-requires complete saved spectra for both metrics.
-Use ``--skip-optimization-path-rank`` to omit these cached path figures when
-only the current VQE and random-point results should be plotted. This does
-not recompute or reuse stale optimization-path spectra.
-
-The plotting implementation lives in ``dpqc_reset_visualize_runtime.py``.
-It is launched in a separate Python process with the result family fixed to
-``dpqc_reset``. Keeping the model selection here non-configurable prevents a
-reset visualization command from silently reading the original DPQC archive.
-The reset plotter also validates ``reset_model_metadata.json`` before it
-loads the numerical results.  VQE figures are labeled with the optimizer saved
-in the numerical archive; legacy archives without that field are labeled Adam.
+Results use figs/dpqc_reset/u3_cartan/h_<h>/, with figures under
+figures/energy/ and figures/qfim/. The reset_model_metadata.json marker is
+validated before loading archives. Legacy Hessian plotting is available
+only through its explicit specialized flags.
 
 Examples::
 
-    python src/dpqc/DPQC_overparam_reset_visualize.py
     python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1
-    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --loss-heatmap-only
-    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --gap-normalized-only
-    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --optimization-path-rank-only
-    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --qfim-spectrum-only --qfim-spectrum-layers 2,7
-    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --hessian-only
-    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --hessian-only --reuse-hessian-results
+    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --qfim-spectrum-only
+    python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --qfim-logdet-only
 
-In a Jupyter notebook::
-
-    !python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1
+The plotting runtime is dpqc_reset_visualize_runtime.py, launched in its
+own process with the result family fixed to dpqc_reset.
 """
 
 from __future__ import annotations
@@ -255,10 +137,10 @@ def _parse_cli_args(
     default_hessian_samples, default_hessian_seed = _default_hessian_settings()
     parser = argparse.ArgumentParser(
         description=(
-            "Visualize saved fixed-Rx(pi) reset-DPQC VQE, random-point QFIM, "
-            "and QFIM-style random-point Hessian statistics, spectra, and "
-            "three energy-width-normalized curvature figures. "
-            "Hessian results are reused by default."
+            "Visualize saved fixed-Rx(pi) reset-DPQC VQE and random-point QFIM. "
+            ""
+            ""
+            "Default plotting uses VQE and QFIM results only."
         )
     )
     parser.add_argument(
@@ -620,7 +502,7 @@ def _build_visualizer_command(
         command.append("--gap-normalized-only")
         return tuple(command)
 
-    # The runtime's plain mode renders existing Hessians when available.
+    # The runtime's plain mode uses VQE and QFIM results only.
     # Only explicit Hessian mode flags can request fresh numerical analysis.
     hessian_requested = bool(hessian_only or with_hessian or hessian_spectrum_only)
     command.extend(("--hessian-spectrum-bins", str(_positive_int(str(hessian_spectrum_bins)))))

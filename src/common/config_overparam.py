@@ -8,13 +8,14 @@
 # ------------------------------------------------------------
 # Both compute launchers select cached approximate QNG without --stage or
 # --solver flags (QNG_SOLVER / QNG_METRIC_REFRESH below). An explicit
-# --stage overrides these settings (analysis, all, vqe, qfim, hessian, qng).
+# --stage overrides these settings (analysis, all, vqe, qfim, qng).
 UNITARY_PQC_DEFAULT_STAGE = "qng"
 DPQC_RESET_DEFAULT_STAGE = "qng"
 # None follows MAX_LAYER / DENSE_UNTIL_LAYER / SPARSE_STEP below. Set a
 # positive integer or a sequence, e.g. (1, 2, 4), to select specific depths.
 # QNG runs every selected trial at every selected depth. CLI flags override
-# these settings. Each trial retains its own optimization history and metric.
+# these settings. Each trial keeps its own state and metric cache; saved
+# history detail is controlled by QNG_HISTORY_MODE below.
 QNG_LAYERS = None
 QNG_STEPS = 3000
 # None follows NUM_RUNS below (IDs 1..NUM_RUNS). QNG_TRIAL_IDS, when set,
@@ -30,8 +31,12 @@ QNG_REGULARIZATION = 0.001
 QNG_SOLVER = "cached_woodbury"
 QNG_METRIC_REFRESH = 20
 QNG_METRIC_RANK = None  # Positive rank for cached_lowrank; None keeps every mode.
-# None saves dense histories for exact, compact Gram snapshots for fast solvers.
-# True restores dense qfim_history for consumers requiring the legacy array.
+# Compact saves scalar learning curves and sparse parameter checkpoints only.
+# Full opts into all parameter/gradient/direction and metric histories.
+QNG_HISTORY_MODE = "compact"
+QNG_HISTORY_SAMPLE_EVERY = 1000
+# Only applies to history_mode="full": None saves dense histories for exact
+# and Gram snapshots for fast solvers. True saves dense F for every update.
 QNG_STORE_QFIM_HISTORY = None
 QNG_TAU_RHO = 1e-12
 QNG_NEGATIVE_EIGENVALUE_TOLERANCE = 1e-12

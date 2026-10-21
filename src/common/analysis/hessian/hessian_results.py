@@ -1,6 +1,7 @@
 """Load saved DPQC Hessians and derive threshold-dependent plot quantities.
 
-Schemas 2 and 3 store signed Hessian matrices and their parameter points; changing
+Schema 4 stores signed spectra and entrywise sums. Schemas 2 and 3 store
+signed Hessian matrices and their parameter points; changing
 the analysis threshold does not require running the quantum circuit again.
 Schema 1 contains only summaries and can be used at its saved threshold.
 This module deliberately depends only on NumPy, not on JAX or TensorCircuit.
@@ -12,6 +13,10 @@ import math
 from pathlib import Path
 
 import numpy as np
+
+from common.analysis.hessian.hessian_storage import (
+    load_compact_hessian_layer, rank_and_condition, summarize_hessian_matrices,
+)
 
 
 RESULT_NAME = "hessian_random_points.npz"
@@ -80,13 +85,14 @@ def load_random_hessian_result(
     expected_output_family: str = "dpqc",
     rank_threshold: float = 1e-12,
 ):
-    """Validate an archive and derive rank/condition from its signed matrices.
+    """Validate an archive and derive rank/condition from its signed spectrum.
 
     Rank counts ``abs(eigenvalue) >= rank_threshold``. Condition is the ratio
     of the largest to smallest active absolute eigenvalue, or NaN if none are
-    active. The returned matrices, theta points, and signed eigenvalues are
-    available for additional plots; these dictionaries are empty for schema 1.
-    Only requested layers are loaded and diagonalized.
+    active. Compact archives return spectra and matrix_statistics_by_layer;
+    their matrix and theta mappings are empty. Older raw archives also return
+    matrices and theta points. Schema 1 has only rank/condition summaries.
+    Only requested layers are loaded; raw matrices are diagonalized once.
     """
     threshold = float(rank_threshold)
     if not math.isfinite(threshold) or threshold <= 0.0:
@@ -104,16 +110,17 @@ def load_random_hessian_result(
 
     rank_by_layer, condition_by_layer = {}, {}
     hessian_by_layer, theta_by_layer, eigenvalues_by_layer = {}, {}, {}
+    matrix_statistics_by_layer = {}
     with np.load(path, allow_pickle=False) as archive:
         missing = sorted(_COMMON_METADATA.difference(archive.files))
         if missing:
             raise KeyError(f"Hessian archive {path} is missing: {', '.join(missing)}.")
         schema = _integer_scalar(archive, "schema_version")
-        if schema not in (1, 2, 3):
-            raise ValueError(f"Unsupported Hessian schema version {schema}; expected 1, 2, or 3.")
-        if family == "dpqc_reset" and schema != 3:
+        if schema not in (1, 2, 3, 4):
+            raise ValueError(f"Unsupported Hessian schema version {schema}; expected 1, 2, 3, or 4.")
+        if family == "dpqc_reset" and schema not in (3, 4):
             raise ValueError(
-                "Reset-DPQC Hessians require schema 3 for the 60-parameter "
+                "Reset-DPQC Hessians require schema 3 or 4 for the 60-parameter "
                 "U3-Cartan model. Recompute the reset Hessian results."
             )
         archived_h = float(_scalar(archive, "h_param"))
@@ -152,7 +159,14 @@ def load_random_hessian_result(
 
         for layer in layers:
             dimension = parameters_per_layer * layer
-            if schema >= 2:
+            if schema == 4:
+                eigenvalues, statistics = load_compact_hessian_layer(
+                    archive, layer, num_samples, dimension,
+                )
+                eigenvalues_by_layer[layer] = eigenvalues
+                matrix_statistics_by_layer[layer] = statistics
+                ranks, conditions = rank_and_condition(eigenvalues, threshold)
+            elif schema >= 2:
                 matrices = _real_array(archive, f"L{layer}_hessian", (num_samples, dimension, dimension))
                 theta = _real_array(archive, f"L{layer}_theta", (num_samples, dimension))
                 if not np.allclose(matrices, matrices.swapaxes(-1, -2), rtol=1e-10, atol=1e-14):
@@ -160,16 +174,11 @@ def load_random_hessian_result(
                 eigenvalues = np.linalg.eigvalsh(matrices)
                 if not np.all(np.isfinite(eigenvalues)):
                     raise FloatingPointError(f"Non-finite Hessian eigenvalues at L={layer}.")
-                absolute = np.abs(eigenvalues)
-                active = absolute >= threshold
-                ranks = np.count_nonzero(active, axis=1)
-                largest = np.max(np.where(active, absolute, 0.0), axis=1)
-                smallest = np.min(np.where(active, absolute, np.inf), axis=1)
-                conditions = np.full(num_samples, np.nan)
-                np.divide(largest, smallest, out=conditions, where=ranks > 0)
+                ranks, conditions = rank_and_condition(eigenvalues, threshold)
                 hessian_by_layer[layer] = matrices
                 theta_by_layer[layer] = theta
                 eigenvalues_by_layer[layer] = eigenvalues
+                matrix_statistics_by_layer[layer] = summarize_hessian_matrices(matrices)
             else:
                 ranks = _real_array(archive, f"L{layer}_rank", (num_samples,))
                 if np.any(ranks != np.rint(ranks)) or np.any(ranks < 0) or np.any(ranks > dimension):
@@ -197,4 +206,5 @@ def load_random_hessian_result(
         "rank_by_layer": rank_by_layer, "condition_by_layer": condition_by_layer,
         "hessian_by_layer": hessian_by_layer, "theta_by_layer": theta_by_layer,
         "eigenvalues_by_layer": eigenvalues_by_layer,
+        "matrix_statistics_by_layer": matrix_statistics_by_layer,
     }

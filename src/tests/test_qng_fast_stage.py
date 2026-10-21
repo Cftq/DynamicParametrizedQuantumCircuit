@@ -52,7 +52,7 @@ def test_fast_sweep_saves_reconstructable_snapshots_and_resets_each_cache(
     monkeypatch.setattr(qng_stage, "_PROJECT_ROOT", tmp_path)
     path = qng_stage.run_qng_stage(
         circuit, layers=[1, 2], trial_ids=[1, 2], steps=3,
-        solver="cached_woodbury", metric_refresh=20, metric_rank=None,
+        solver="cached_woodbury", metric_refresh=20, metric_rank=None, history_mode="full",
         learning_rate=0.02, regularization=0.03, h_param=0.25, device="cpu",
         parameter_bank_dir=tmp_path / "bank", parameter_seed=31,
     )
@@ -107,7 +107,7 @@ def test_opt_in_dense_history_preserves_each_updates_cached_metric(
     path = qng_stage.run_qng_stage(
         "unitary", layers=1, trial_id=1, steps=5, device="cpu",
         solver="cached_lowrank", metric_refresh=2, metric_rank=1,
-        store_qfim_history=True, parameter_bank_dir=tmp_path / "bank",
+        store_qfim_history=True, history_mode="full", parameter_bank_dir=tmp_path / "bank",
     )
     saved = _read_archive(path)
     assert path.parent.name == "cached_lowrank_refresh_2_rank_1"
@@ -166,7 +166,7 @@ def test_invalid_fast_stage_settings_fail_before_writes(monkeypatch, tmp_path, s
 @pytest.mark.parametrize("arguments", [
     [],
     ["--solver", "cached_lowrank", "--metric-refresh", "10", "--metric-rank", "32",
-     "--store-qfim-history"],
+     "--store-qfim-history", "--history-mode", "full"],
     ["--solver", "woodbury", "--metric-rank", "none", "--no-store-qfim-history"],
 ])
 def test_compute_forwards_fast_options_and_defaults(monkeypatch, circuit, arguments):

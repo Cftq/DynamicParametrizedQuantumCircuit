@@ -142,7 +142,7 @@ def _save_spectrum(eigenvalues, *, layer, threshold, signed, outpath):
 def save_hessian_statistic_figures(result, *, figures_dir, count_thresholds, h_param):
     """Save QFIM counterpart PDFs and auditable per-sample/statistical arrays.
 
-    ``result`` is the validated matrix archive from ``hessian_results``. Its
+    ``result`` is the validated Hessian archive from ``hessian_results``. Its
     eigenvalues are reused, so plotting never repeats the eigendecomposition.
     Layer and sample counts come from the archive, not compute configuration.
     """
@@ -156,7 +156,11 @@ def save_hessian_statistic_figures(result, *, figures_dir, count_thresholds, h_p
             result["eigenvalues_by_layer"][layer],
             threshold=threshold, count_thresholds=thresholds,
         )
-        metrics["abs_entry_sum"] = np.sum(np.abs(result["hessian_by_layer"][layer]), axis=(1, 2))
+        statistics = result.get("matrix_statistics_by_layer", {})
+        metrics["abs_entry_sum"] = (
+            statistics[layer]["abs_entry_sum"] if layer in statistics
+            else np.sum(np.abs(result["hessian_by_layer"][layer]), axis=(1, 2))
+        )
         metrics_by_layer[layer] = metrics
 
     active_label = rf"$|\lambda_i| \geq {_threshold_tex(threshold)}$"

@@ -234,7 +234,7 @@ sample_iter_set = set()
 
 KEEP_WIRES = KEEP_WIRES_4
 QFIM_EFFECTIVE_RANK_THRESHOLD = cfg.QFIM_EFFECTIVE_RANK_THRESHOLD
-HESSIAN_RANDOM_SCHEMA_VERSION = 1
+HESSIAN_RANDOM_SCHEMA_VERSION = 2
 HESSIAN_RANK_DEFINITION = (
     "count(abs(eigenvalue) >= hessian_rank_threshold)"
 )
@@ -314,20 +314,12 @@ def _ensure_unitary_result_dirs() -> None:
     os.makedirs(figures_dir, exist_ok=True)
     os.makedirs(energy_fig_dir, exist_ok=True)
     os.makedirs(qfim_fig_dir, exist_ok=True)
-    os.makedirs(hs_fig_dir, exist_ok=True)
-    os.makedirs(hessian_fig_dir, exist_ok=True)
     os.makedirs(qfim_rank_dir, exist_ok=True)
     os.makedirs(qfim_rank_random_dir, exist_ok=True)
-    os.makedirs(hs_eigs_dir, exist_ok=True)
-    os.makedirs(hs_eigs_reduced_0123_dir, exist_ok=True)
-    os.makedirs(hs_rank_dir, exist_ok=True)
-    os.makedirs(hs_rank_random_dir, exist_ok=True)
     os.makedirs(circuit_dir, exist_ok=True)
     os.makedirs(numerical_results_dir, exist_ok=True)
     os.makedirs(energy_results_dir, exist_ok=True)
     os.makedirs(qfim_results_dir, exist_ok=True)
-    os.makedirs(hs_results_dir, exist_ok=True)
-    os.makedirs(hessian_results_dir, exist_ok=True)
 
 
 def save_npz_result(outpath: str, **arrays) -> None:
@@ -339,7 +331,7 @@ def save_npz_result(outpath: str, **arrays) -> None:
     outdir = os.path.dirname(outpath)
     if outdir:
         os.makedirs(outdir, exist_ok=True)
-    np.savez(outpath, **arrays)
+    np.savez_compressed(outpath, **arrays)
 
 
 def get_parameter_bank() -> ParameterBank:
@@ -501,7 +493,7 @@ def _validated_qfim_eigenvalue_history_layers(
 def save_qfim_random_point_results_by_keep(
     *,
     layers,
-    theta_by_layer: dict,
+    theta_by_layer: Optional[dict] = None,
     rank_keep0123_by_layer: dict,
     eigs_keep0123_by_layer: dict,
     threshold_keep0123_by_layer: dict,
@@ -510,7 +502,11 @@ def save_qfim_random_point_results_by_keep(
     threshold_keep01234_by_layer: dict,
     analysis_batch_size: Optional[int] = None,
 ) -> dict[str, str]:
-    """Save canonical DPQC-style random-point archives for both kept states."""
+    """Save spectra and plot summaries; parameter-bank metadata identifies samples.
+
+    ``theta_by_layer`` remains an optional validation input for older callers.
+    Parameters already live in the shared bank and are not duplicated here.
+    """
     specifications = (
         (
             QFIM_KEEP0123_KEY,
@@ -621,10 +617,6 @@ def save_qfim_random_point_results_by_keep(
             )
             arrays.update(
                 {
-                    f"L{L}_theta": np.asarray(
-                        theta_by_layer[L],
-                        dtype=NP_REAL_DTYPE,
-                    ),
                     f"L{L}_rank": np.asarray(ranks, dtype=rank_dtype),
                     f"L{L}_threshold_rank": np.asarray(
                         ranks,

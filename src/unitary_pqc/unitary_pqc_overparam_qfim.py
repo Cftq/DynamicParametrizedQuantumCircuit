@@ -40,7 +40,7 @@ def run_unitary_pqc_qfim_stage(
     parameter_seed=None,
     parameter_bank_dir=None,
 ) -> dict:
-    """Compute QFIM/HS, reusing saved training samples only for the path."""
+    """Compute QFIM, reusing saved training samples only for the path."""
     if __package__:
         from .unitary_pqc_overparam_cli import load_stage_common
     else:
@@ -551,7 +551,7 @@ def run_random_qfim_analysis(
     make_plots: bool = False,
     analysis_batch_size: Optional[int] = None,
 ) -> None:
-    """Compute only random-point QFIM/HS metrics with fixed-size JAX batches."""
+    """Compute only random-point QFIM metrics with fixed-size JAX batches."""
     if __package__:
         from . import unitary_pqc_overparam_common as _common
     else:
@@ -650,42 +650,29 @@ def run_random_qfim_analysis(
 
     _common.qfim_eigs_pure_by_layer = {}        # L -> (NUM_QFIM_SAMPLES, num_params) or None
     _common.qfim_eigs_reduced_by_layer = {}     # L -> (NUM_QFIM_SAMPLES, num_params)
-    # Raw clipped spectra feed the canonical keep archives.  The dictionaries
-    # above retain the historical threshold-masked representation.
-    qfim_eigs_pure_raw_by_layer = {}
-    qfim_eigs_reduced_raw_by_layer = {}
+    # Share the raw clipped arrays between runtime state and canonical output.
+    # Keeping a second, threshold-masked copy at every depth wastes memory.
+    qfim_eigs_pure_raw_by_layer = _common.qfim_eigs_pure_by_layer
+    qfim_eigs_reduced_raw_by_layer = _common.qfim_eigs_reduced_by_layer
 
     # fixed thresholds used in rank computation
     _common.qfim_thresh_pure_by_layer = {}      # L -> (NUM_QFIM_SAMPLES,) or None
     _common.qfim_thresh_reduced_by_layer = {}   # L -> (NUM_QFIM_SAMPLES,)
-    _common.hs_rank_reduced_by_layer = {}       # L -> (NUM_QFIM_SAMPLES,)
-    _common.hs_eigs_reduced_by_layer = {}       # L -> (NUM_QFIM_SAMPLES, num_params)
-    _common.hs_thresh_reduced_by_layer = {}     # L -> (NUM_QFIM_SAMPLES,)
-    hs_rank_pure_by_layer = {}
-    hs_eigs_pure_by_layer = {}
-    hs_thresh_pure_by_layer = {}
 
     _common.qfim_eigs_dir = _common.os.path.join(_common.qfim_fig_dir, "eigs")
     _common.qfim_eigs_pure_dir = _common.os.path.join(_common.qfim_eigs_dir, "pure_full")
     _common.qfim_eigs_reduced_0123_dir = _common.os.path.join(_common.qfim_eigs_dir, "reduced_keep_0123")
     _common.qfim_rank_dir = _common.os.path.join(_common.qfim_fig_dir, "rank")
     _common.qfim_rank_random_dir = _common.os.path.join(_common.qfim_rank_dir, "random_points")
-    _common.hs_eigs_dir = _common.os.path.join(_common.hs_fig_dir, "eigs")
-    _common.hs_eigs_reduced_0123_dir = _common.os.path.join(_common.hs_eigs_dir, "reduced_keep_0123")
-    _common.hs_rank_dir = _common.os.path.join(_common.hs_fig_dir, "rank")
-    _common.hs_rank_random_dir = _common.os.path.join(_common.hs_rank_dir, "random_points")
 
     _common.os.makedirs(_common.qfim_rank_random_dir, exist_ok=True)
-    _common.os.makedirs(_common.hs_eigs_dir, exist_ok=True)
-    _common.os.makedirs(_common.hs_eigs_reduced_0123_dir, exist_ok=True)
-    _common.os.makedirs(_common.hs_rank_random_dir, exist_ok=True)
-    _common._ensure_unitary_result_dirs()
+    _common.os.makedirs(_common.qfim_results_dir, exist_ok=True)
 
     # tqdm: Layers (QFIM)
     for L in _common.tqdm(_common.qfim_layer_list, desc="Layers (QFIM)", unit="layer"):
         num_params = _common.num_params_per_layer * L
 
-        _common.qfim_random_thetas_by_layer[L] = _common.get_parameter_bank().get(
+        random_thetas = _common.get_parameter_bank().get(
             L, _common.NUM_QFIM_SAMPLES,
         )
 
@@ -704,7 +691,7 @@ def run_random_qfim_analysis(
             reduced_qfim_eigs_raw,
             reduced_qfim_thresholds,
         ) = _common._evaluate_analysis_in_batches(
-            _common.qfim_random_thetas_by_layer[L],
+            random_thetas,
             red_qfim_batch_runner,
             batch_size=effective_analysis_batch_size,
             description=(
@@ -716,10 +703,6 @@ def run_random_qfim_analysis(
             reduced_qfim_ranks,
             dtype=_common.NP_INT_DTYPE,
         )
-        _common.qfim_eigs_reduced_by_layer[L] = _common.np.asarray(
-            reduced_qfim_eigs_masked,
-            dtype=_common.NP_REAL_DTYPE,
-        )
         qfim_eigs_reduced_raw_by_layer[L] = _common.np.asarray(
             reduced_qfim_eigs_raw,
             dtype=_common.NP_REAL_DTYPE,
@@ -729,53 +712,10 @@ def run_random_qfim_analysis(
             dtype=_common.NP_REAL_DTYPE,
         )
 
-        del red_qfim_batch_runner
+        del red_qfim_batch_runner, reduced_qfim_eigs_masked
         _common._release_jax_compilation_cache()
 
-        # --------------------------
-        # Hilbert-Schmidt tangent Gram matrix (keep 0..3)
-        #   G_ij = Re Tr[(partial_i rho)(partial_j rho)]
-        #   computed via the equivalent Frobenius form after Hermitian symmetrization.
-        # --------------------------
-        red_hs_batch_runner = make_hs_analysis_batch_runner(
-            num_layers=L,
-            keep_wires=_common.KEEP_WIRES,
-            jvp_chunk=_common.RED_JVP_CHUNK,
-            representation="reduced",
-        )
-        (
-            reduced_hs_ranks,
-            reduced_hs_eigs_masked,
-            _,
-            reduced_hs_thresholds,
-        ) = _common._evaluate_analysis_in_batches(
-            _common.qfim_random_thetas_by_layer[L],
-            red_hs_batch_runner,
-            batch_size=effective_analysis_batch_size,
-            description=(
-                f"Reduced HS batches (L={L}, "
-                f"batch={effective_analysis_batch_size})"
-            ),
-        )
-        _common.hs_rank_reduced_by_layer[L] = _common.np.asarray(
-            reduced_hs_ranks,
-            dtype=_common.NP_INT_DTYPE,
-        )
-        _common.hs_eigs_reduced_by_layer[L] = _common.np.asarray(
-            reduced_hs_eigs_masked,
-            dtype=_common.NP_REAL_DTYPE,
-        )
-        _common.hs_thresh_reduced_by_layer[L] = _common.np.asarray(
-            reduced_hs_thresholds,
-            dtype=_common.NP_REAL_DTYPE,
-        )
-
-        del red_hs_batch_runner
-        _common._release_jax_compilation_cache()
-
-        # For a normalized pure state, G_HS = F_Q / 2 exactly.  Evaluate the
-        # pure QFIM once in batches and derive both pure result families from
-        # its spectrum, avoiding a duplicate state-Jacobian calculation.
+        # Full five-qubit pure-state QFIM.
         pure_qfim_batch_runner = make_qfim_analysis_batch_runner(
             num_layers=L,
             jvp_chunk=_common.RED_JVP_CHUNK,
@@ -787,11 +727,11 @@ def run_random_qfim_analysis(
             pure_qfim_eigs_raw,
             pure_qfim_thresholds,
         ) = _common._evaluate_analysis_in_batches(
-            _common.qfim_random_thetas_by_layer[L],
+            random_thetas,
             pure_qfim_batch_runner,
             batch_size=effective_analysis_batch_size,
             description=(
-                f"Pure(full) QFIM/HS batches (L={L}, "
+                f"Pure(full) QFIM batches (L={L}, "
                 f"batch={effective_analysis_batch_size})"
             ),
         )
@@ -805,10 +745,6 @@ def run_random_qfim_analysis(
                 pure_qfim_ranks,
                 dtype=_common.NP_INT_DTYPE,
             )
-            _common.qfim_eigs_pure_by_layer[L] = _common.np.asarray(
-                pure_qfim_eigs_masked,
-                dtype=_common.NP_REAL_DTYPE,
-            )
             qfim_eigs_pure_raw_by_layer[L] = _common.np.asarray(
                 pure_qfim_eigs_raw,
                 dtype=_common.NP_REAL_DTYPE,
@@ -818,124 +754,14 @@ def run_random_qfim_analysis(
                 dtype=_common.NP_REAL_DTYPE,
             )
 
-        pure_hs_eigs_raw = 0.5 * _common.np.asarray(
-            pure_qfim_eigs_raw,
-            dtype=_common.NP_REAL_DTYPE,
-        )
-        pure_hs_thresholds = _common.np.full(
-            (pure_hs_eigs_raw.shape[0],),
-            _common.QFIM_EFFECTIVE_RANK_THRESHOLD,
-            dtype=_common.NP_REAL_DTYPE,
-        )
-        pure_hs_eigs_masked = _common.np.where(
-            pure_hs_eigs_raw > pure_hs_thresholds[:, None],
-            pure_hs_eigs_raw,
-            _common.NP_REAL_DTYPE(0.0),
-        )
-        pure_hs_ranks = _common.np.sum(
-            pure_hs_eigs_raw > pure_hs_thresholds[:, None],
-            axis=1,
-        )
-        hs_rank_pure_by_layer[L] = _common.np.asarray(
-            pure_hs_ranks,
-            dtype=_common.NP_INT_DTYPE,
-        )
-        hs_eigs_pure_by_layer[L] = _common.np.asarray(
-            pure_hs_eigs_masked,
-            dtype=_common.NP_REAL_DTYPE,
-        )
-        hs_thresh_pure_by_layer[L] = _common.np.asarray(
-            pure_hs_thresholds, dtype=_common.NP_REAL_DTYPE
-        )
-
-        del pure_qfim_batch_runner
+        del pure_qfim_batch_runner, pure_qfim_eigs_masked, random_thetas
         _common._release_jax_compilation_cache()
 
-        if make_plots:
-            _common._save_qfim_eigs_violinplot_by_index(
-                _common.hs_eigs_reduced_by_layer[L],
-                title=rf"HS tangent Gram eigenvalues at {_common.NUM_QFIM_SAMPLES} random points (L={L})",
-                outpath=_common.os.path.join(_common.hs_eigs_reduced_0123_dir, f"L{L}_reduced_0123.pdf"),
-                rank_thresholds=_common.hs_thresh_reduced_by_layer[L],
-                ylabel="HS tangent Gram eigenvalue",
-            )
-            _common.plot_style.save_eigenvalue_histograms_by_trial(
-                _common.hs_eigs_reduced_by_layer[L],
-                outdir=_common.os.path.join(
-                    _common.hs_eigs_reduced_0123_dir,
-                    "histograms",
-                    "random_points",
-                    f"L{L}",
-                ),
-                matrix_tag="unitary_pqc_hs_gram",
-                matrix_label="HS tangent Gram",
-                num_layers=L,
-                context_tag="random",
-                context_label="random point",
-                condition_tag="reduced0123",
-                condition_label="reduced keep=(0,1,2,3)",
-                color="C3",
-            )
 
-
-    _common.save_npz_result(
-        _common.os.path.join(_common.qfim_results_dir, "qfim_random_points.npz"),
-        **_common.parameter_metadata(_common.NUM_QFIM_SAMPLES),
-        h_param=_common.np.asarray(_common.h_param, dtype=_common.NP_REAL_DTYPE),
-        num_qfim_samples=_common.np.asarray(_common.NUM_QFIM_SAMPLES, dtype=_common.NP_INT_DTYPE),
-        qfim_sample_seed_base=_common.np.asarray(_common.QFIM_SAMPLE_SEED_BASE, dtype=_common.NP_INT_DTYPE),
-        qfim_effective_rank_threshold=_common.np.asarray(
-            _common.QFIM_EFFECTIVE_RANK_THRESHOLD,
-            dtype=_common.NP_REAL_DTYPE,
-        ),
-        layers=_common.np.asarray(_common.qfim_layer_list, dtype=_common.NP_INT_DTYPE),
-        pure_qfim_layer_threshold=_common.np.asarray(
-            _common.PURE_QFIM_LAYER_THRESHOLD,
-            dtype=_common.NP_INT_DTYPE,
-        ),
-        red_jvp_chunk=_common.np.asarray(_common.RED_JVP_CHUNK, dtype=_common.NP_INT_DTYPE),
-        analysis_batch_size=_common.np.asarray(
-            effective_analysis_batch_size,
-            dtype=_common.NP_INT_DTYPE,
-        ),
-        **{
-            f"L{int(L)}_theta": arr
-            for L, arr in _common.qfim_random_thetas_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_rank_reduced": arr
-            for L, arr in _common.qfim_rank_reduced_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_eigs_reduced_desc": arr
-            for L, arr in _common.qfim_eigs_reduced_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_rank_threshold_reduced": arr
-            for L, arr in _common.qfim_thresh_reduced_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_rank_pure": arr
-            for L, arr in _common.qfim_rank_pure_by_layer.items()
-            if arr is not None
-        },
-        **{
-            f"L{int(L)}_eigs_pure_desc": arr
-            for L, arr in _common.qfim_eigs_pure_by_layer.items()
-            if arr is not None
-        },
-        **{
-            f"L{int(L)}_rank_threshold_pure": arr
-            for L, arr in _common.qfim_thresh_pure_by_layer.items()
-            if arr is not None
-        },
-    )
-
-    # Canonical per-keep archives mirror the DPQC core rank/eigenvalue/trace
-    # naming.  The historical combined archive remains available to loaders.
+    # Keep one raw spectrum per subsystem. Rank-masked spectra can always
+    # be recovered from the saved threshold; no legacy duplicate is written.
     _common.qfim_random_result_paths_by_keep = _common.save_qfim_random_point_results_by_keep(
         layers=_common.qfim_layer_list,
-        theta_by_layer=_common.qfim_random_thetas_by_layer,
         rank_keep0123_by_layer=_common.qfim_rank_reduced_by_layer,
         eigs_keep0123_by_layer=qfim_eigs_reduced_raw_by_layer,
         threshold_keep0123_by_layer=_common.qfim_thresh_reduced_by_layer,
@@ -944,60 +770,6 @@ def run_random_qfim_analysis(
         threshold_keep01234_by_layer=_common.qfim_thresh_pure_by_layer,
         analysis_batch_size=effective_analysis_batch_size,
     )
-
-    _common.save_npz_result(
-        _common.os.path.join(_common.hs_results_dir, "hs_random_points_reduced_0123.npz"),
-        **_common.parameter_metadata(_common.NUM_QFIM_SAMPLES),
-        h_param=_common.np.asarray(_common.h_param, dtype=_common.NP_REAL_DTYPE),
-        num_hs_samples=_common.np.asarray(_common.NUM_QFIM_SAMPLES, dtype=_common.NP_INT_DTYPE),
-        hs_sample_seed_base=_common.np.asarray(_common.QFIM_SAMPLE_SEED_BASE, dtype=_common.NP_INT_DTYPE),
-        hs_effective_rank_threshold=_common.np.asarray(
-            _common.QFIM_EFFECTIVE_RANK_THRESHOLD,
-            dtype=_common.NP_REAL_DTYPE,
-        ),
-        layers=_common.np.asarray(_common.qfim_layer_list, dtype=_common.NP_INT_DTYPE),
-        red_jvp_chunk=_common.np.asarray(_common.RED_JVP_CHUNK, dtype=_common.NP_INT_DTYPE),
-        analysis_batch_size=_common.np.asarray(
-            effective_analysis_batch_size,
-            dtype=_common.NP_INT_DTYPE,
-        ),
-        **{
-            f"L{int(L)}_theta": arr
-            for L, arr in _common.qfim_random_thetas_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_rank": arr
-            for L, arr in _common.hs_rank_reduced_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_eigs_desc": arr
-            for L, arr in _common.hs_eigs_reduced_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_rank_threshold": arr
-            for L, arr in _common.hs_thresh_reduced_by_layer.items()
-        },
-    )
-
-    _common.save_npz_result(
-        _common.os.path.join(_common.hs_results_dir, "hs_random_points_pure_full.npz"),
-        **_common.parameter_metadata(_common.NUM_QFIM_SAMPLES),
-        h_param=_common.np.asarray(_common.h_param, dtype=_common.NP_REAL_DTYPE),
-        num_hs_samples=_common.np.asarray(_common.NUM_QFIM_SAMPLES, dtype=_common.NP_INT_DTYPE),
-        hs_sample_seed_base=_common.np.asarray(_common.QFIM_SAMPLE_SEED_BASE, dtype=_common.NP_INT_DTYPE),
-        hs_effective_rank_threshold=_common.np.asarray(_common.QFIM_EFFECTIVE_RANK_THRESHOLD, dtype=_common.NP_REAL_DTYPE),
-        layers=_common.np.asarray(_common.qfim_layer_list, dtype=_common.NP_INT_DTYPE),
-        representation=_common.np.asarray("pure_full"),
-        hs_implementation=_common.np.asarray("pure_qfim_spectrum_over_2"),
-        analysis_batch_size=_common.np.asarray(
-            effective_analysis_batch_size,
-            dtype=_common.NP_INT_DTYPE,
-        ),
-        **{f"L{int(L)}_rank": arr for L, arr in hs_rank_pure_by_layer.items()},
-        **{f"L{int(L)}_eigs_desc": arr for L, arr in hs_eigs_pure_by_layer.items()},
-        **{f"L{int(L)}_rank_threshold": arr for L, arr in hs_thresh_pure_by_layer.items()},
-    )
-
 
     if not make_plots:
         return
@@ -1171,67 +943,12 @@ def run_random_qfim_analysis(
         lw=1.0,
     )
 
-    _common.new_prx_figure(width="double")
-    ax = _common.plt.gca()
-
-    for idx, L in enumerate(_common.qfim_layer_list):
-        color = _common.cmap(idx / num_layers)
-        hs_dataset = _common._make_violin_ready(
-            _common.hs_rank_reduced_by_layer[L],
-            ensure_positive=False,
-            tiny=1e-12,
-        )
-
-        vp_hs = _common.plt.violinplot(
-            [hs_dataset],
-            positions=[float(L)],
-            widths=violin_w_rank,
-            showmeans=False,
-            showmedians=True,
-            showextrema=True,
-        )
-        _common._style_violin(
-            vp_hs,
-            facecolor=color,
-            edgecolor=color,
-            alpha=0.18,
-            linewidth=1.0,
-            linecolor=color,
-            linealpha=0.7,
-        )
-
-    ax.set_xticks(x_all)
-    ax.set_xticklabels(x_labels)
-    ax.set_xlabel("Number of Layers")
-    ax.set_ylabel(r"HS effective rank $(\lambda_k > 10^{-12})$")
-    _common.set_prx_title(
-        rf"HS tangent Gram rank at {_common.NUM_QFIM_SAMPLES} random points",
-        ax=ax,
-    )
-    ax.grid(True, axis="y", alpha=0.3)
-
-    _common.save_current_figure(
-        _common.os.path.join(_common.hs_rank_random_dir, "hs_rank_violinplot_random_points_reduced_0123.pdf"),
-        outside_legend=False,
-    )
-
-    _common.plot_qfim_rank_max_by_layer(
-        _common.hs_rank_reduced_by_layer,
-        _common.qfim_layer_list,
-        color="C3",
-        title=rf"Maximum HS tangent Gram rank at {_common.NUM_QFIM_SAMPLES} random points",
-        ylabel=r"Maximum HS effective rank $(\lambda_k > 10^{-12})$",
-        outpath=_common.os.path.join(_common.hs_rank_random_dir, "hs_rank_max_random_points_reduced_0123.pdf"),
-        marker="D",
-        lw=1.0,
-    )
-
 
 def run_optimization_path_qfim_analysis(
     *,
     analysis_batch_size: Optional[int] = None,
 ) -> None:
-    """Compute trajectory QFIM/HS eigenspectra with fixed-size JAX batches."""
+    """Compute trajectory QFIM eigenspectra with fixed-size JAX batches."""
     if __package__:
         from . import unitary_pqc_overparam_common as _common
     else:
@@ -1241,7 +958,7 @@ def run_optimization_path_qfim_analysis(
     effective_analysis_batch_size = _common._resolve_analysis_batch_size(
         analysis_batch_size
     )
-    # QFIM/HS eigenspectra along the Unitary-PQC VQE optimization path.
+    # QFIM eigenspectra along the Unitary-PQC VQE optimization path.
     # Rank metrics are intentionally excluded; the saved spectra support the
     # separate QFIM Trace and eigenvalue-count visualizations.
     # ============================================================
@@ -1271,54 +988,6 @@ def run_optimization_path_qfim_analysis(
             eigs_keep01234_by_layer=qfim_eigs_history_pure,
             analysis_batch_size=effective_analysis_batch_size,
         )
-    )
-
-    _common.hs_eigs_history_by_layer = compute_hs_eigenvalue_history_by_layer(
-        _common.theta_sample_traces_by_layer,
-        _common.layer_list,
-        keep_wires=_common.KEEP_WIRES,
-        jvp_chunk=_common.RED_JVP_CHUNK,
-        batch_size=effective_analysis_batch_size,
-    )
-    _common.save_npz_result(
-        _common.os.path.join(
-            _common.hs_results_dir,
-            "hs_eigs_history_optimization_path_reduced_0123.npz",
-        ),
-        sample_iters=_common.np.asarray(_common.sample_iters, dtype=_common.NP_INT_DTYPE),
-        plot_iters=_common._qfim_history_plot_iterations(_common.sample_iters),
-        layers=_common.np.asarray(_common.layer_list, dtype=_common.NP_INT_DTYPE),
-        representation=_common.np.asarray("reduced_mixed"),
-        analysis_batch_size=_common.np.asarray(
-            effective_analysis_batch_size,
-            dtype=_common.NP_INT_DTYPE,
-        ),
-        **{
-            f"L{int(L)}_eigs": arr
-            for L, arr in _common.hs_eigs_history_by_layer.items()
-        },
-    )
-
-    # Reuse the already-batched pure QFIM spectra: G_HS = F_Q / 2.
-    hs_eigs_history_pure = {
-        int(L): 0.5 * _common.np.asarray(eigs, dtype=_common.NP_REAL_DTYPE)
-        for L, eigs in qfim_eigs_history_pure.items()
-    }
-    _common.save_npz_result(
-        _common.os.path.join(
-            _common.hs_results_dir,
-            "hs_eigs_history_optimization_path_pure_full.npz",
-        ),
-        sample_iters=_common.np.asarray(_common.sample_iters, dtype=_common.NP_INT_DTYPE),
-        plot_iters=_common._qfim_history_plot_iterations(_common.sample_iters),
-        layers=_common.np.asarray(_common.layer_list, dtype=_common.NP_INT_DTYPE),
-        representation=_common.np.asarray("pure_full"),
-        hs_implementation=_common.np.asarray("pure_qfim_spectrum_over_2"),
-        analysis_batch_size=_common.np.asarray(
-            effective_analysis_batch_size,
-            dtype=_common.NP_INT_DTYPE,
-        ),
-        **{f"L{int(L)}_eigs": arr for L, arr in hs_eigs_history_pure.items()},
     )
 
 

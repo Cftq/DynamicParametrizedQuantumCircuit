@@ -29,7 +29,7 @@ def test_standalone_trial_preserves_default_sweep(monkeypatch, tmp_path, circuit
     monkeypatch.setattr(qng, "make_qng_evaluator", _quadratic_factory)
     common = dict(
         layers=1, steps=1, regularization=0.03, device="cpu", h_param=0.25, solver="exact",
-        parameter_seed=31, parameter_bank_dir=tmp_path / "bank",
+        parameter_seed=31, parameter_bank_dir=tmp_path / "bank", history_mode="full",
     )
     summary_path = qng_stage.run_qng_stage(circuit, num_runs=2, learning_rate=0.01, **common)
     summary = _read_archive(summary_path)
@@ -82,7 +82,7 @@ def test_public_api_uses_config_with_explicit_overrides(monkeypatch, tmp_path, c
         from dpqc.DPQC_overparam_reset_qng import run_reset_qng_stage as run
     path = run(
         layers=1, trial_id=1, device="cpu", h_param=0.25,
-        parameter_seed=31, parameter_bank_dir=tmp_path / "bank", solver="exact", **overrides,
+        parameter_seed=31, parameter_bank_dir=tmp_path / "bank", solver="exact", history_mode="full", **overrides,
     )
     assert isinstance(path, Path)
     archive = _read_archive(path)

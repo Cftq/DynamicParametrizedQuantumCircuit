@@ -3,8 +3,8 @@
 """Visualize saved U3-Cartan Unitary-PQC numerical results.
 
 Train once with ``unitary_pqc_overparam_vqe.py`` when needed, then
-calculate QFIM/HS and Hessian with their separate programs (or the default
-``unitary_pqc_overparam_compute.py`` analysis stage). This script loads
+calculate QFIM with ``unitary_pqc_overparam_qfim.py`` (or the analysis stage
+of ``unitary_pqc_overparam_compute.py``). This script loads
 saved .npz results under
 ``figs/unitary_pqc/u3_cartan/h_<h_param>/numerical_results`` and generates
 numerical figures without recomputing VQE or QFIM quantities. Circuit drawings
@@ -13,7 +13,9 @@ are handled independently by
 QFIM eigenvalue, Trace, and spectral-Shannon-entropy figures use the canonical
 unmasked spectra. Trace sums finite eigenvalues satisfying the inclusive fixed
 rank cutoff; entropy normalizes that active spectrum and uses the natural log.
-Saved Hessian matrices also yield energy-width-normalized diagonal and total
+Normal visualization uses VQE and QFIM archives only; HS and Hessian results
+are not required or rendered. Optional ``--hessian-only`` processing of saved
+Hessian spectra and entrywise sums yields energy-width-normalized diagonal and total
 squared curvature, curvature effective rank, and negative-curvature fraction.
 These four quantities use all eigenvalues, without an effective-rank cutoff.
 Hessian output also includes the same statistics as reset-DPQC: participation
@@ -295,7 +297,7 @@ def _render_unitary_hessian_result(
             ),
         )
     statistics, curvature = None, None
-    if result["hessian_by_layer"]:
+    if result["eigenvalues_by_layer"]:
         statistics = save_hessian_statistic_figures(
             result, figures_dir=figures_dir,
             count_thresholds=cfg.QFIM_PATH_EIGCOUNT_THRESHOLDS, h_param=h_param,
@@ -304,14 +306,15 @@ def _render_unitary_hessian_result(
             result["hessian_by_layer"], h_param=h_param, figures_dir=figures_dir,
             hamiltonian_matrix=hamiltonian_matrix,
             eigenvalues_by_layer=result["eigenvalues_by_layer"],
+            matrix_statistics_by_layer=result.get("matrix_statistics_by_layer"),
         )
         figure_paths.update(statistics["figure_paths"])
         figure_paths.update(curvature["figure_paths"])
     else:
         warnings.warn(
             "The saved Hessian archive contains only rank/condition summaries; "
-            "spectrum-dependent statistics and curvature figures require raw "
-            "matrices. Refresh the archive with "
+            "spectrum-dependent statistics and curvature figures require spectra "
+            "and entrywise sums. Refresh the archive with "
             "unitary_pqc_overparam_hessian.py "
             f"--h-param {h_param}.",
             RuntimeWarning, stacklevel=2,
@@ -2534,7 +2537,9 @@ def _plot_random_hessian_results() -> None:
 
 
 def _load_random_qfim_results() -> None:
-    qfim_path = os.path.join(upqc.qfim_results_dir, "qfim_random_points.npz")
+    # Canonical archives contain all metadata needed for plotting. Older runs
+    # also saved a combined archive and parameter copies; neither is required.
+    qfim_path = os.path.join(upqc.qfim_results_dir, "qfim_random_points_keep0123.npz")
     qfim_result = _load_required_result(qfim_path)
     layers = [int(L) for L in np.asarray(qfim_result["layers"], dtype=NP_INT_DTYPE)]
 
@@ -2546,20 +2551,11 @@ def _load_random_qfim_results() -> None:
         np.asarray(qfim_result["qfim_sample_seed_base"]).item()
     )
     upqc.RED_JVP_CHUNK = int(np.asarray(qfim_result["red_jvp_chunk"]).item())
-    upqc.PURE_QFIM_LAYER_THRESHOLD = int(
-        np.asarray(qfim_result["pure_qfim_layer_threshold"]).item()
-    )
+    upqc.PURE_QFIM_LAYER_THRESHOLD = max(layers, default=0) + 1
+    del qfim_result
 
-    # Keep the historical combined archive only for metadata and theta
-    # samples.  Its spectra are threshold-masked and therefore cannot support
-    # the inclusive Trace definition at the exact threshold boundary.
+    # Plotting depends on the spectra, not the sampled parameter vectors.
     upqc.qfim_random_thetas_by_layer = {}
-
-    for L in layers:
-        upqc.qfim_random_thetas_by_layer[L] = np.asarray(
-            qfim_result[f"L{L}_theta"],
-            dtype=NP_REAL_DTYPE,
-        )
 
     upqc.qfim_eigs_by_keep = {
         keep_key: _load_canonical_random_qfim_eigenvalues(
@@ -2586,33 +2582,6 @@ def _load_random_qfim_results() -> None:
         for keep_key, eigs_by_layer in upqc.qfim_eigs_by_keep.items()
     }
 
-    hs_path = os.path.join(
-        upqc.hs_results_dir,
-        "hs_random_points_reduced_0123.npz",
-    )
-    hs_result = _load_required_result(hs_path)
-
-    upqc.hs_eigs_reduced_by_layer = {}
-
-    for L in layers:
-        upqc.hs_eigs_reduced_by_layer[L] = np.asarray(
-            hs_result[f"L{L}_eigs_desc"],
-            dtype=NP_REAL_DTYPE,
-        )
-
-    hs_pure_result = _load_required_result(
-        os.path.join(upqc.hs_results_dir, "hs_random_points_pure_full.npz")
-    )
-    upqc.hs_eigs_pure_by_layer = {
-        L: np.asarray(hs_pure_result[f"L{L}_eigs_desc"], dtype=NP_REAL_DTYPE)
-        for L in layers
-    }
-
-    _load_random_hessian_results(
-        expected_layers=layers,
-        expected_num_samples=upqc.NUM_QFIM_SAMPLES,
-    )
-
 
 def _plot_random_qfim_results(*, rank_threshold=None) -> None:
     upqc.qfim_rank_result = run_unitary_qfim_rank_visualization(
@@ -2620,14 +2589,12 @@ def _plot_random_qfim_results(*, rank_threshold=None) -> None:
         figures_dir=Path(upqc.qfim_fig_dir) / "rank" / "random_points",
         rank_threshold=rank_threshold,
     )
-    hs_eigs_reduced_0123_dir = upqc.hs_eigs_reduced_0123_dir
     qfim_trace_dir = os.path.join(upqc.qfim_fig_dir, "trace")
     qfim_shannon_entropy_dir = os.path.join(
         upqc.qfim_fig_dir,
         "shannon_entropy",
     )
 
-    os.makedirs(hs_eigs_reduced_0123_dir, exist_ok=True)
     os.makedirs(upqc.qfim_eigs_reduced_0123_dir, exist_ok=True)
     os.makedirs(upqc.qfim_eigs_pure_dir, exist_ok=True)
     os.makedirs(qfim_trace_dir, exist_ok=True)
@@ -2699,48 +2666,11 @@ def _plot_random_qfim_results(*, rank_threshold=None) -> None:
             ),
         )
 
-    for L in upqc.qfim_layer_list:
-        upqc.plot_style.save_eigenvalue_histograms_by_trial(
-            upqc.hs_eigs_reduced_by_layer[L],
-            outdir=os.path.join(
-                hs_eigs_reduced_0123_dir,
-                "histograms",
-                "random_points",
-                f"L{L}",
-            ),
-            matrix_tag="unitary_pqc_hs_gram",
-            matrix_label="HS tangent Gram",
-            num_layers=L,
-            context_tag="random",
-            context_label="random point",
-            condition_tag="reduced0123",
-            condition_label="reduced keep=(0,1,2,3)",
-            color=METRIC_COLORS["hs"],
-        )
-        upqc.plot_style.save_eigenvalue_histograms_by_trial(
-            upqc.hs_eigs_pure_by_layer[L],
-            outdir=os.path.join(
-                upqc.hs_eigs_dir, "pure_full", "histograms", "random_points", f"L{L}"
-            ),
-            matrix_tag="unitary_pqc_hs_gram",
-            matrix_label="HS tangent Gram",
-            num_layers=L,
-            context_tag="random",
-            context_label="random point",
-            condition_tag="pure_full",
-            condition_label="pure full state",
-            color=METRIC_COLORS["hs"],
-        )
-
     spectral_random_summaries = (
         (upqc.qfim_eigs_reduced_by_layer, upqc.qfim_eigs_reduced_0123_dir,
          "Reduced QFIM", "qfim_reduced", False),
         (upqc.qfim_eigs_pure_by_layer, upqc.qfim_eigs_pure_dir,
          "Pure-state QFIM", "qfim_pure", False),
-        (upqc.hs_eigs_reduced_by_layer, upqc.hs_eigs_reduced_0123_dir,
-         "HS tangent Gram", "hs", False),
-        (upqc.hs_eigs_pure_by_layer, os.path.join(upqc.hs_eigs_dir, "pure_full"),
-         "Pure-full HS tangent Gram", "hs_pure", False),
     )
     for eigs, directory, label, tag, use_abs in spectral_random_summaries:
         if not eigs or not any(value is not None for value in eigs.values()):
@@ -2752,8 +2682,6 @@ def _plot_random_qfim_results(*, rank_threshold=None) -> None:
             outpath=os.path.join(directory, f"{tag}_eigcount_threshold_overlay_random_points.pdf"),
             use_absolute_values=use_abs,
         )
-
-    _plot_random_hessian_results()
 
 
 def _load_optimization_path_results() -> None:
@@ -2802,25 +2730,6 @@ def _load_optimization_path_results() -> None:
         for keep_key, eigs_by_layer in upqc.qfim_eigs_history_by_keep.items()
     }
 
-    hs_eigs_path = os.path.join(
-        upqc.hs_results_dir,
-        "hs_eigs_history_optimization_path_reduced_0123.npz",
-    )
-    hs_result = _load_required_result(hs_eigs_path)
-    upqc.hs_eigs_history_by_layer = {
-        L: np.asarray(hs_result[f"L{L}_eigs"], dtype=NP_REAL_DTYPE)
-        for L in layers
-    }
-    hs_pure_result = _load_required_result(
-        os.path.join(
-            upqc.hs_results_dir,
-            "hs_eigs_history_optimization_path_pure_full.npz",
-        )
-    )
-    upqc.hs_eigs_history_pure_by_layer = {
-        L: np.asarray(hs_pure_result[f"L{L}_eigs"], dtype=NP_REAL_DTYPE)
-        for L in layers
-    }
 
 def _plot_optimization_path_results() -> None:
     qfim_trace_dir = os.path.join(upqc.qfim_fig_dir, "trace")
@@ -2891,9 +2800,6 @@ def _plot_optimization_path_results() -> None:
         (upqc.qfim_eigs_history_by_layer, upqc.qfim_eigs_dir, "QFIM", "qfim", False),
         (upqc.qfim_eigs_history_pure_by_layer, os.path.join(upqc.qfim_eigs_dir, "pure_full"),
          "Pure-full QFIM", "qfim_pure", False),
-        (upqc.hs_eigs_history_by_layer, upqc.hs_eigs_dir, "HS tangent Gram", "hs", False),
-        (upqc.hs_eigs_history_pure_by_layer, os.path.join(upqc.hs_eigs_dir, "pure_full"),
-         "Pure-full HS tangent Gram", "hs_pure", False),
     )
     for eigs, directory, label, tag, use_abs in spectral_path_summaries:
         if not eigs:

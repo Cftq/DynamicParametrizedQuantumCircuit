@@ -1,16 +1,18 @@
 # Unitary-PQC：末尾の Rz → Rx → Rz を除いた Cartan 回路
 
+QNG は既定で `--history-mode compact` を使用し、計算・可視化に必要な履歴だけを保存します。保存項目と設定は [結果の省容量保存](../common/docs/README_result_storage.md) を参照してください。
+
 ## 縮約状態の SLD-QFIM による複数層・複数試行 QNG
 
 compute の既定の stage は `qng` です。`--stage` を省略すると、設定されたすべての層数と試行IDの組合せを Quantum Natural Gradient で最適化します。
 `--solver` も省略すると、計量を20 stepごとに更新する近似 QNG（`cached_woodbury`）を使います。コマンドで QNG や近似方式を明示する必要はありません。
-現在の既定値は **層数 `1, 2, ..., 10, 12, 14, 16`、各層100試行、各試行100 step** です。
+現在の既定値は **層数 `1, 2, ..., 10, 12, 14, 16`、各層100試行、各試行3000 step** です。
 各深さの角度は既存の回路順の `P = 60L` 要素です。試行ID（1始まり）、`--parameter-seed`、`--parameter-bank-dir` で共通バンクの初期値を選びます。
 同じ層数・試行ID・シード・バンクなら Reset-DPQC と初期値が一致し、同じ試行IDでは浅い回路の初期値が深い回路の先頭部分と一致します。
 各最適化はその初期値から独立に開始し、浅い回路の最適化結果を次の深さへ引き継ぎません。
 
 ```powershell
-# 既定の層スケジュール・各層100試行・各試行100 stepで QNG を実行
+# 既定の層スケジュール・各層100試行・各試行3000 stepで QNG を実行
 python src/unitary_pqc/unitary_pqc_overparam_compute.py --h-param 0.1
 
 # 1・2・4層を各3試行（試行ID 1, 2, 3）で実行
@@ -29,20 +31,20 @@ python src/unitary_pqc/unitary_pqc_overparam_compute.py --layers 1 2 --trial-ids
 `QNG_LAYERS = [1, 2, 4]`、`QNG_NUM_RUNS = 3` のように QNG だけを変更できます。
 特定の試行は `QNG_TRIAL_ID` または `QNG_TRIAL_IDS` で選択でき、既定値はいずれも `None` です。
 設定で複数の試行指定が有効なら、`QNG_TRIAL_IDS`、`QNG_TRIAL_ID`、`QNG_NUM_RUNS`、`NUM_RUNS` の順に優先します。
-更新回数は `QNG_STEPS = 100` で、VQE の `STEPS` とは独立です。
+更新回数は `QNG_STEPS = 3000` で、VQE の `STEPS` とは独立です。
 Python API の `run_unitary_pqc_qng_stage()` も、層数・試行ID・更新回数・学習率などを省略すると、同じ `config_overparam.py` の設定を使います。
 明示したコマンドライン引数が設定ファイルより優先されます。`--num-runs`、`--trial-id`、`--trial-ids` は同時に指定できません。
-`all` は従来の VQE・QFIM/HS・Hessian の実行順を維持し、QNG は含みません。
+`all` は従来の VQE・QFIM の実行順を維持し、QNG は含みません。
 
 QNG は q4 をトレースした q0, q1, q2, q3 の縮約密度行列 `(16, 16)` を使用します。
 計算基底では q0 が最上位で、Reset-DPQC と同じ出力系・基底順です。
 `--solver exact` では各試行・各stepで現在の角度から `rho`、全状態微分 `D_i = ∂rho/∂theta_i`、
 `b_i = Re Tr(H D_i)`、全パラメータの相関を含む `(P, P)` の SLD-QFIM `F` を再計算します。
 `h` を固定し、`(F + lambda I) v = b` を直接解いて `theta <- theta - eta v` で更新します。
-計量は SLD-QFIM そのもの（純粋状態では `F = 4 g_FS`）で、正則化前の `F` を記録します。
+計量は SLD-QFIM そのもの（純粋状態では `F = 4 g_FS`）で、行列履歴の保存を指定した場合は正則化前の `F` を記録します。
 試行間で `F` や勾配を平均・共有せず、各試行の完全な QFIM を使います。
 試行は順番に実行し、同じ深さではコンパイル済みの状態微分評価器を再利用します。
-各試行の履歴を保存してから大きな QFIM 履歴を解放するため、全試行の QFIM 履歴を同時には保持しません。
+既定では QFIM・Gram の履歴を蓄積せず、更新に必要な現在の計量だけを保持します。各試行の結果は順次保存します。
 
 既定は `--solver cached_woodbury --metric-refresh 20 --metric-rank none` です。
 実 Gram 行列 `F = A.T @ A` と Cholesky 分解を0, 20, 40, ... stepで更新し、
@@ -50,7 +52,7 @@ QNG は q4 をトレースした q0, q1, q2, q3 の縮約密度行列 `(16, 16)`
 `cached_lowrank --metric-rank 64` などでは更新時のみ SVD 近似を使います。
 キャッシュは深さ・試行ごとに独立です。詳細は [QNG solver の説明](../common/docs/README_qng_solvers.md) を参照してください。
 
-既定値は `--steps 100`、`--learning-rate 0.01`、`--regularization 0.001`、
+既定値は `--steps 3000`、`--learning-rate 0.01`、`--regularization 0.001`、
 `--tau-rho 1e-12`、`--negative-eigenvalue-tolerance 1e-12`、`--jvp-chunk 8` です。
 `tau_rho` は密度行列の固有値和 `p_a + p_b` に対する閾値で、QFIM のランク閾値や `lambda` とは独立です。
 一方がゼロ固有値でも、和が閾値を超える項は含めます。許容幅を超える負固有値はエラーにします。
@@ -59,13 +61,13 @@ QNG は q4 をトレースした q0, q1, q2, q3 の縮約密度行列 `(16, 16)`
 デバイス指定は JAX の状態・状態微分の計算に適用されます。固有分解、QFIM の組み立て、正則化付き線形求解は
 CPU 上の NumPy/SciPy で行い、固有ベクトルや QFIM 自体は微分しません。
 
-各試行の `theta_history` は `(steps+1, P)`、
+`--history-mode full` を指定した場合、各試行の `theta_history` は `(steps+1, P)`、
 `energy_history` は `(steps+1,)`、`gradient_history` と `direction_history` は `(steps, P)`、
-exact または `--store-qfim-history` 指定時の `qfim_history` は `(steps, P, P)`、`rho_eigenvalue_history` は `(steps+1, 16)` です。
+full モードの exact または `--store-qfim-history` 指定時の `qfim_history` は `(steps, P, P)`、`rho_eigenvalue_history` は `(steps+1, 16)` です。
 `steps+1` 点の配列は初期状態と最終更新後を含みます。1試行の QFIM 履歴の配列サイズは `8 * steps * (60L)^2` bytes です。
 全層・全試行の QFIM 履歴の非圧縮サイズは `8 * R * steps * sum_L((60L)^2)` bytes となります。試行を順次保存しても保存容量は試行数に比例します。
 全stepの密行列を明示保存する場合、13深さ・各100試行・各100 stepでは、QFIM 履歴だけでモデルごとに約263 GiB（圧縮前）になります。
-高速モードの既定保存は計量更新時の `gram_history` と `metric_source_steps` で、この密行列履歴を作りません。
+高速 solver でも既定の compact モードでは `gram_history` を保存しません。全角度履歴や計量更新時の Gram 行列が必要な場合は `--history-mode full` を指定します。
 層数と試行IDをそれぞれ1つ選ぶ場合、exact の保存先は `figs/unitary_pqc/u3_cartan/h_<h>/numerical_results/qng/qng_L<L>_trial_<trial_id>.npz` です。
 高速モードでは `qng/` の下に `<solver>_refresh_<K>_rank_<fullまたはr>/` を挟みます。
 既定では `cached_woodbury_refresh_20_rank_full/` です。以下の集計パスも同じ solver 別ディレクトリ内です。
@@ -75,11 +77,11 @@ exact または `--store-qfim-history` 指定時の `qfim_history` は `(steps, 
 各試行の履歴は `numerical_results/qng/qng_sweep_results_trials/qng_L<L>_trial_<trial_id>.npz` に保存します。
 その後に層数と試行IDをそれぞれ1つ選んで再実行しても、集計結果が参照する個別ファイルを上書きしません。
 層数の個数を `K`、試行数を `R` とすると、`layers` は `(K,)`、`trial_ids` は `(R,)`、
-`energy_history` は `(K, R, steps+1)`、`initial_energies` と `final_energies` は `(K, R)` です。
+fullモードの `energy_history` は `(K, R, steps+1)`、`initial_energies` と `final_energies` は `(K, R)` です。
 `trial_archive_paths` は各試行の NPZ への相対パス `(K, R)`、`completed` は完了済みの組合せを示す真偽値 `(K, R)` です。
 集計ファイルを試行完了ごとに更新し、`status` に `running`・`failed`・`complete` を記録します。
 全試行の完了時には、試行間の平均と標準偏差 `energy_mean_history`・`energy_std_history` `(K, steps+1)` も保存します。
-QFIM または Gram の履歴は個別ファイルに保存され、集計ファイルには重複して格納しません。
+full モードで保存する QFIM または Gram の履歴は個別ファイルに置き、集計ファイルには重複して格納しません。
 `--output <file.npz>` は1層・1試行ならその試行ファイル、複数実行なら集計ファイルの保存先です。
 複数実行で `--output /dir/experiment.npz` を指定すると、個別ファイルは `/dir/experiment_trials/qng_L<L>_trial_<trial_id>.npz` に保存します。
 集計ファイルの `trial_archive_paths` は、既定の保存先でもカスタム出力でも、集計ファイルから各試行ファイルへのサブディレクトリを含む相対パスになります。
@@ -103,15 +105,15 @@ QFIM または Gram の履歴は個別ファイルに保存され、集計ファ
 
 系の量子ビットは q0–q3、補助量子ビットは q4 です。各層で `(1,3)`、`(2,3)`、`(0,2)`、`(0,4)` の順に4個の U3-Cartan ブロックを適用します。各ブロックは、両量子ビット上の独立な `Ry → Rz → Ry`、`Rxx → Ryy → Rzz`、両量子ビット上の独立な `Ry → Rz → Ry` で構成されます。ここで U3 はこの Euler 回転を指します。
 
-**1層のパラメータ数は `4 × 15 = 60`、L層では `60L` です。** q4 の各層末尾にあった `Rz(varphi) → Rx(2*phi) → Rz(varphi)` を削除しています。5量子ビット全体をユニタリに発展させ、測定・reset・測定結果に応じた操作は行いません。エネルギーは系の4量子ビットを対象とし、QFIM・HS は系の縮約状態と5量子ビット全体の純粋状態を解析します。
+**1層のパラメータ数は `4 × 15 = 60`、L層では `60L` です。** q4 の各層末尾にあった `Rz(varphi) → Rx(2*phi) → Rz(varphi)` を削除しています。5量子ビット全体をユニタリに発展させ、測定・reset・測定結果に応じた操作は行いません。エネルギーは系の4量子ビットを対象とし、QFIM は系の縮約状態と5量子ビット全体の純粋状態を解析します。
 
 ## 最適化から解析・描画まで
 
 各試行・各層の初期パラメータは、reset-DPQC と同じ永続パラメータバンクから読み込みます。層数を増やすと既存層の初期値をそのまま引き継ぎ、新しい層の60角度を追加します。例えば同じ試行では、1層の初期値が2層の初期値の先頭60要素と完全に一致します。最適化は毎回この初期値から開始し、全層の角度を更新します。
 
-同じ層数・試行IDの VQE 初期値、ランダム点 QFIM・HS・Hessian の評価点は一致します。既定のシードは `config_overparam.PARAMETER_SEED`、保存先は `figs/shared_parameters/u3_cartan/seed_<seed>/` です。`--parameter-seed 42`（別名 `--seed-base`）と `--parameter-bank-dir <directory>` は compute と個別工程で共通に指定できます。試行数・層数・バッチサイズ・実行順序を変えても、既存の値は変わりません。詳細は [共通パラメータの仕様](../common/docs/README_shared_parameters.md) を参照してください。
+同じ層数・試行IDの VQE 初期値、ランダム点 QFIM の評価点は一致します。既定のシードは `config_overparam.PARAMETER_SEED`、保存先は `figs/shared_parameters/u3_cartan/seed_<seed>/` です。`--parameter-seed 42`（別名 `--seed-base`）と `--parameter-bank-dir <directory>` は compute と個別工程で共通に指定できます。試行数・層数・バッチサイズ・実行順序を変えても、既存の値は変わりません。詳細は [共通パラメータの仕様](../common/docs/README_shared_parameters.md) を参照してください。
 
-VQE の `NUM_RUNS` と解析の `NUM_QFIM_SAMPLES` を同じ数にすると全試行が対応し、異なる場合も共通する試行IDの点は一致します。VQE 結果に `L{L}_theta_initial`、解析結果に `L{L}_theta`、両方にシード・バンクID・`trial_ids` を保存します。旧方式の結果を新しい対応関係で比較する場合は、同じシードで再計算してください。最適化経路の解析は保存済み履歴の各時点で評価します。
+VQE の `NUM_RUNS` と解析の `NUM_QFIM_SAMPLES` を同じ数にすると全試行が対応し、異なる場合も共通する試行IDの点は一致します。VQE 結果に `L{L}_theta_initial`、解析結果にはシード・バンクID・`trial_ids` を保存し、ランダム点の角度は共通バンクを参照します。旧方式の結果を新しい対応関係で比較する場合は、同じシードで再計算してください。最適化経路の解析は保存済み履歴の各時点で評価します。
 
 従来の VQE と解析・描画を一通り実行する場合は、次のセルを順に実行します。例は `h=0.1` です。
 
@@ -121,56 +123,34 @@ VQE の `NUM_RUNS` と解析の `NUM_QFIM_SAMPLES` を同じ数にすると全�
 !python src/unitary_pqc/unitary_pqc_overparam_draw_circuits.py --h-param 0.1
 ```
 
-`--stage all` は VQE、QFIM・HS、Hessian をそれぞれ別の Python プロセスで順に実行します。描画は保存済み結果を使用します。最適化・可視化・回路描画で同じ `--h-param` を指定してください。回路描画は指定した `h` の保存先を使用します。個別のファイルや出力先を指定する場合は `--input` と `--output-dir` で上書きできます。
+`--stage all` は VQE、QFIM をそれぞれ別の Python プロセスで順に実行します。描画は保存済み結果を使用します。最適化・可視化・回路描画で同じ `--h-param` を指定してください。回路描画は指定した `h` の保存先を使用します。個別のファイルや出力先を指定する場合は `--input` と `--output-dir` で上書きできます。
 
 ## 工程を個別に実行する
 
 | コマンドの指定 | 処理 |
 | --- | --- |
-| `compute.py --stage all` | 最適化、その後 QFIM・HS と Hessian |
-| `compute.py --stage vqe` または `_vqe.py` | 最適化と学習結果の保存 |
-| `compute.py`、`compute.py --stage qng` または `_qng.py` | 複数層・複数試行の縮約状態 SLD-QFIM による QNG。`--layers 1 2 4 --num-runs 3` などで変更可能 |
-| `compute.py --stage analysis` | QFIM・HS と Hessian |
-| `compute.py --stage qfim` または `_qfim.py` | ランダム点と最適化経路の QFIM・HS |
-| `compute.py --stage hessian` または `_hessian.py` | ランダム点の Hessian |
+| `compute.py` または `--stage qng` | QNGによる学習 |
+| `compute.py --stage vqe` | VQEによる学習 |
+| `compute.py --stage analysis` または `--stage qfim` | QFIM解析 |
+| `compute.py --stage all` | VQE学習、その後QFIM解析 |
 
-**既定の stage は `qng` です。従来の VQE は `--stage all` または `--stage vqe`、解析だけを実行する場合は `--stage analysis` を指定してください。** 通常の QFIM は保存済み VQE パラメータ履歴を読み込みます。同じ60パラメータ回路の VQE 結果があれば、学習を繰り返さず解析できます。
+ランダム点だけの解析には `--random-only` を指定します。VQE結果は不要です。
 
 ```python
-# 最適化だけ
-!python src/unitary_pqc/unitary_pqc_overparam_vqe.py --h-param 0.1
-
-# 保存済み学習結果を使って QFIM・HS と Hessian を計算
-!python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage analysis --h-param 0.1
-
-# 解析工程をそれぞれ実行する場合
-!python src/unitary_pqc/unitary_pqc_overparam_qfim.py --h-param 0.1
-!python src/unitary_pqc/unitary_pqc_overparam_hessian.py --h-param 0.1
+!python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage qfim --random-only --h-param 0.1 --parameter-seed 42 --device auto
 ```
 
-ランダム点だけの QFIM・HS には `--random-only` を指定します。この場合、VQE の保存結果は不要です。Hessian は常に VQE・QFIM の保存結果から独立して計算します。同じ設定なら、ランダム点 QFIM と Hessian は同じ乱数シード・パラメータ点を使用します。
-
-```python
-# ランダム点 QFIM・HS だけ
-!python src/unitary_pqc/unitary_pqc_overparam_qfim.py --h-param 0.1 --random-only
-
-# ランダム点 QFIM・HS と Hessian
-!python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage analysis --h-param 0.1 --random-only
-```
-
-全体の可視化は、VQE、ランダム点と最適化経路の QFIM・HS、Hessian の保存結果を使用します。`--random-only` で計算した結果だけを描画するときは、以下の専用モードを使用してください。
+`--random-only` を付けない場合は、保存済みVQEパラメータ履歴で最適化経路のQFIMも計算します。
+通常の解析ではQFIMのみを計算し、HS・Hessianを実行しません。
 
 ## 保存済み結果の可視化
 
 ```python
-# 全体の図：エネルギー、収束、QFIM、HS、Hessian など
+# 全体の図：エネルギー、収束、QFIM
 !python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1
 
 # エネルギー誤差をスペクトルギャップで規格化した図と成功確率
 !python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1 --gap-normalized-only
-
-# Hessian のランク・条件数・固有値など
-!python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1 --hessian-only
 
 # QFIM ランクの平均・SEM・最小・最大
 !python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1 --qfim-rank-only --qfim-rank-threshold 1e-12
@@ -236,17 +216,17 @@ QFIM ランクは `lambda_i >= threshold` の個数です。log-determinant は�
 
 ## GPU・WSL と計算設定
 
-デバイス選択は measured_1・DPQC と同じです。`--device auto` では VQE は利用可能な GPU を使用し、QFIM・HS と Hessian は CPU を使用します。`--device cpu` は選択した全工程を CPU に固定し、`--device gpu` は GPU を必須にします。Windows では既存の `.dpqc-gpu-wsl.json` に従って WSL 環境へ引き継ぎます。環境構築は [DPQC の GPU 実行手順](../dpqc/README_gpu.md) を参照してください。
+デバイス選択は measured_1・DPQC と同じです。`--device auto` では VQE は利用可能な GPU を使用し、QFIM は CPU を使用します。`--device cpu` は選択した全工程を CPU に固定し、`--device gpu` は GPU を必須にします。Windows では既存の `.dpqc-gpu-wsl.json` に従って WSL 環境へ引き継ぎます。環境構築は [DPQC の GPU 実行手順](../dpqc/README_gpu.md) を参照してください。
 
 `--device` の省略時は環境変数 `DPQC_DEVICE` が優先されるため、工程別の自動選択には `--device auto` を明示できます。実際のデバイスは起動時の `[DPQC] JAX backend: gpu/cpu` に表示されます。計算精度は float64 / complex128 です。
 
-層数、試行数、最適化ステップ数、乱数シードなどは [config_overparam.py](../common/config_overparam.py) の設定を使用します。`--vqe-batch-size` は学習用、`--analysis-batch-size` は QFIM・HS・Hessian 用です。
+層数、試行数、最適化ステップ数、乱数シードなどは [config_overparam.py](../common/config_overparam.py) の設定を使用します。`--vqe-batch-size` は学習用、`--analysis-batch-size` は QFIM 用です。
 
 ```python
 !python src/unitary_pqc/unitary_pqc_overparam_compute.py --h-param 0.1 --stage all --device auto --analysis-batch-size 1
 ```
 
-Python からの `run_unitary_pqc_overparam()` は、CPU の同一プロセス内で学習から解析まで行う互換 API です。GPU 学習と CPU 解析を組み合わせる場合は上記 CLI を使用してください。工程ごとの API は `run_unitary_pqc_vqe_stage()`、`run_unitary_pqc_qfim_stage()`、`run_unitary_pqc_hessian_stage()` です。
+Python からの `run_unitary_pqc_overparam()` は、CPU の同一プロセス内で学習から解析まで行う互換 API です。GPU 学習と CPU 解析を組み合わせる場合は上記 CLI を使用してください。工程ごとの API は `run_unitary_pqc_vqe_stage()`、`run_unitary_pqc_qfim_stage()` です。
 
 ## 保存先とモデルの区別
 
@@ -257,8 +237,6 @@ Python からの `run_unitary_pqc_overparam()` は、CPU の同一プロセス�
 | `numerical_results/energy/` | VQE のパラメータ・エネルギー履歴など |
 | `numerical_results/qng/` | QNG の各層・各試行の QFIM または Gram と最適化履歴、solver別の集計結果 |
 | `numerical_results/qfim/` | QFIM のランダム点・最適化経路解析 |
-| `numerical_results/hs/` | Hilbert–Schmidt metric の解析 |
-| `numerical_results/hessian/` | Hessian の行列と集計結果 |
 | `figures/` | 各解析の図 |
 | `optimized_circuits/` | 最適化済み回路図 |
 

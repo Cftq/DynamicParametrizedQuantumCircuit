@@ -433,15 +433,24 @@ def qng_step(theta, evaluation, *, learning_rate, regularization):
 def run_qng(
     theta0, evaluate, *, steps, learning_rate, regularization, solver="exact",
     metric_refresh=20, metric_rank=None, store_qfim_history=None,
+    history_mode="full", sample_every=100,
 ):
     """Run one trial, keeping every gradient current and metric caches local.
 
-    ``exact`` preserves the dense callable API and full update histories.
-    Fast solvers require the extra methods from ``make_qng_evaluator`` and
-    store compact effective-Gram snapshots only at ``metric_update_steps``.
+    ``history_mode="full"`` preserves the original full update histories.
+    Fast solvers require the extra methods from ``make_qng_evaluator`` and,
+    in full history mode, store effective-Gram snapshots at metric refreshes.
     ``metric_source_steps[t]`` identifies the snapshot used for update t.
     Optional dense histories preserve one entry per update, repeating cached
     metrics. ``qfim_history_steps`` identifies their source refresh iterates.
+
+    ``history_mode="compact"`` stores energy, gradient norm, density spectrum,
+    and scalar diagnostics per step, and theta only every ``sample_every``
+    steps, always including the initial and final iterate. Explicit
+    ``theta_history_steps`` identifies the stored iterates in both modes.
+    Gradient, direction, dense-QFIM and Gram histories are empty in compact
+    mode; only the current metric cache is retained during optimization.
+    This changes storage only, never the optimization updates.
 
     JAX compilation and first executions are measured before optimization.
     Metric timing includes density tangents and host spectral algebra. Refresh
@@ -456,15 +465,21 @@ def run_qng(
     choices = ("exact", "woodbury", "cached_woodbury", "cached_lowrank")
     if solver not in choices:
         raise ValueError(f"solver must be one of {choices}.")
+    if history_mode not in ("full", "compact"):
+        raise ValueError("history_mode must be 'full' or 'compact'.")
+    compact = history_mode == "compact"
+    sample_every = _integer(sample_every, "sample_every", minimum=1)
     metric_refresh = _integer(metric_refresh, "metric_refresh", minimum=1)
     if metric_rank is not None:
         metric_rank = _integer(metric_rank, "metric_rank", minimum=1)
         if solver != "cached_lowrank":
             raise ValueError("metric_rank is only supported by cached_lowrank.")
     if store_qfim_history is None:
-        store_qfim_history = solver == "exact"
+        store_qfim_history = not compact and solver == "exact"
     elif not isinstance(store_qfim_history, (bool, np.bool_)):
         raise ValueError("store_qfim_history must be a boolean or None.")
+    if compact and store_qfim_history:
+        raise ValueError("store_qfim_history=True requires history_mode='full'.")
     fast = solver != "exact"
     if fast and not all(callable(getattr(evaluate, name, None)) for name in (
         "gram", "value_and_grad", "value",
@@ -473,11 +488,19 @@ def run_qng(
     refresh = 1 if solver in ("exact", "woodbury") else metric_refresh
     theta = _theta_array(theta0).copy()
     count = theta.size
+    theta_steps = np.arange(0, steps + 1, sample_every if compact else 1, dtype=np.int64)
+    if theta_steps[-1] != steps:
+        theta_steps = np.append(theta_steps, steps)
+    theta_index = 0
     result = {
-        "theta_history": np.empty((steps + 1, count), dtype=np.float64),
+        "history_mode": np.asarray(history_mode),
+        "sample_every": np.asarray(sample_every, dtype=np.int64),
+        "theta_history_steps": theta_steps,
+        "theta_history": np.empty((theta_steps.size, count), dtype=np.float64),
         "energy_history": np.empty(steps + 1, dtype=np.float64),
-        "gradient_history": np.empty((steps, count), dtype=np.float64),
-        "direction_history": np.empty((steps, count), dtype=np.float64),
+        "gradient_history": np.empty((0 if compact else steps, count), dtype=np.float64),
+        "direction_history": np.empty((0 if compact else steps, count), dtype=np.float64),
+        "gradient_norm_history": np.empty(steps, dtype=np.float64),
         "metric_source_steps": np.empty(steps, dtype=np.int64),
         "residual_norm_history": np.empty(steps, dtype=np.float64),
         "relative_residual_history": np.empty(steps, dtype=np.float64),
@@ -520,7 +543,9 @@ def run_qng(
                 result["metric_seconds_history"][step] = (
                     perf_counter() - step_started - gradient_seconds
                 )
-        result["theta_history"][step] = theta
+        if theta_index < theta_steps.size and step == theta_steps[theta_index]:
+            result["theta_history"][theta_index] = theta
+            theta_index += 1
         result["energy_history"][step] = evaluation["energy"]
         if step == 0:
             dimension = np.asarray(evaluation["rho_eigenvalues"]).size
@@ -542,8 +567,9 @@ def run_qng(
                     metric_rank=metric_rank if solver == "cached_lowrank" else None,
                 )
                 result["factorization_seconds_history"][step] = perf_counter() - started
-                # The cache and its history snapshot share immutable storage.
-                gram_history.append(factor["gram"])
+                if not compact:
+                    # The cache and its history snapshot share immutable storage.
+                    gram_history.append(factor["gram"])
                 if store_qfim_history:
                     cached_dense = factor["gram"].T @ factor["gram"]
                 update_steps.append(step)
@@ -576,13 +602,20 @@ def run_qng(
         theta = theta - learning_rate * direction
         if not np.all(np.isfinite(theta)) or not np.all(np.isfinite(direction)):
             raise FloatingPointError("Regularised QNG update contains non-finite values.")
-        result["gradient_history"][step] = gradient
-        result["direction_history"][step] = direction
+        if not compact:
+            result["gradient_history"][step] = gradient
+            result["direction_history"][step] = direction
+        result["gradient_norm_history"][step] = np.linalg.norm(gradient)
         result["metric_source_steps"][step] = update_steps[-1]
         result["residual_norm_history"][step] = update["residual_norm"]
         result["relative_residual_history"][step] = update["relative_residual"]
         result["refinement_steps_history"][step] = update["refinement_steps"]
         result["step_seconds_history"][step] = perf_counter() - step_started
+        # Do not keep density tangents or the dense regularized solve alive
+        # while constructing the next evaluation. Fast caches remain in factor.
+        del evaluation, update
+        if not fast:
+            del qfim
     optimization_seconds = perf_counter() - optimization_started
     result.update({
         "qfim_history": np.stack(qfim_history) if qfim_history else np.empty(
@@ -626,8 +659,16 @@ def reconstruct_qfim_history(result):
     """Explicitly expand archived snapshots to one effective dense F per update.
 
     This opt-in helper allocates O(steps*P**2) memory. For large runs, use
-    ``gram_history`` and ``metric_source_steps`` directly instead.
+    ``gram_history`` and ``metric_source_steps`` directly instead. Compact
+    histories cannot be expanded; evaluate metrics at their theta snapshots
+    when a later analysis needs them.
     """
+    if str(np.asarray(result.get("history_mode", "full")).item()) == "compact":
+        raise ValueError(
+            "Compact QNG history does not store metric snapshots. Recompute "
+            "metrics at theta_history_steps from theta_history, or run with "
+            "history_mode='full' to retain metric history."
+        )
     sources = np.asarray(result["metric_source_steps"], dtype=np.int64)
     count = np.asarray(result["theta_history"]).shape[1]
     if sources.size == 0:

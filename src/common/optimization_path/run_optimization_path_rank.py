@@ -53,7 +53,7 @@ def _finite_float(value: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", choices=FAMILIES, default="dpqc_reset")
-    parser.add_argument("--metric", choices=("both", *METRICS), default="both")
+    parser.add_argument("--metric", choices=("both", *METRICS), default="qfim")
     parser.add_argument("--h-param", nargs="+", type=_finite_float, default=[0.1, 0.5, 0.9])
     parser.add_argument("--device", choices=("cpu", "gpu"), default="gpu")
     parser.add_argument("--chunk-size", type=_positive_int, default=960)

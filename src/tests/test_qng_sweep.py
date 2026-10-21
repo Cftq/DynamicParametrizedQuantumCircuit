@@ -44,7 +44,7 @@ def test_sweep_runs_every_depth_trial_with_independent_qfim(
     eta, regularization = 0.02, 0.03
     bank_path = tmp_path / "bank"
     path = qng_stage.run_qng_stage(
-        circuit, layers=depths, trial_ids=trials, steps=1, solver="exact",
+        circuit, layers=depths, trial_ids=trials, steps=1, solver="exact", history_mode="full",
         learning_rate=eta, regularization=regularization, h_param=0.25,
         parameter_seed=31, parameter_bank_dir=bank_path, device="cpu",
     )
@@ -176,7 +176,7 @@ def test_failure_keeps_completed_trials_and_marks_summary(monkeypatch, tmp_path)
     output = tmp_path / "custom" / "experiment.npz"
     with pytest.raises(RuntimeError, match="injected second-trial failure"):
         qng_stage.run_qng_stage(
-            "unitary", layers=[1], num_runs=2, steps=1, device="cpu", solver="exact",
+            "unitary", layers=[1], num_runs=2, steps=1, device="cpu", solver="exact", history_mode="full",
             parameter_bank_dir=tmp_path / "bank", output=output,
         )
     summary = _read_archive(output)

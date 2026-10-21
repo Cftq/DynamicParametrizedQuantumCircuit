@@ -195,6 +195,7 @@ def run_qng_stage(
     jvp_chunk=None, trial_id=None, trial_ids=None, num_runs=None, h_param=None,
     device=None, parameter_seed=None, parameter_bank_dir=None, output=None,
     solver=None, metric_refresh=None, metric_rank=_UNSET, store_qfim_history=None,
+    history_mode=None, history_sample_every=None,
 ) -> Path:
     """Optimize every selected (depth, trial ID) independently with SLD-QNG.
 
@@ -205,11 +206,12 @@ def run_qng_stage(
     the shared parameter bank, never from an earlier optimized trial/depth.
 
     Trials run sequentially, reusing one derivative evaluator per depth.
-    Exact mode saves full unregularized F histories. Fast modes save Gram
-    snapshots and their update indices unless store_qfim_history=True.
-    Histories are released after each trial. A sweep saves a summary with
-    energy histories, relative archive paths, and completion flags. This
-    avoids keeping all trials' quadratic-size F histories in memory.
+    Compact histories (the configured default) keep scalar learning curves
+    and sparse parameter checkpoints, never F/Gram/gradient/direction histories.
+    Full histories are an explicit opt-in; exact saves dense F, fast solvers
+    save Gram snapshots unless store_qfim_history=True. A compact sweep keeps
+    online mean/std energy curves and references to each trial's energy curve,
+    without duplicating all trial curves in memory or in the summary.
 
     For one selected pair, return its trial archive (the original API).
     Otherwise return the sweep summary. ``output`` names that returned file;
@@ -220,7 +222,7 @@ def run_qng_stage(
     to state/derivative evaluation; NumPy/SciPy spectral algebra/solves use CPU.
     """
     from common import config_overparam as cfg
-    from common.runtime.qng_cli import QNG_SOLVERS
+    from common.runtime.qng_cli import QNG_SOLVERS, QNG_HISTORY_MODES
     from common.runtime.qng_selection import resolve_qng_selection
 
     if circuit not in ("unitary", "reset"):
@@ -251,13 +253,22 @@ def run_qng_stage(
         metric_rank = _integer(metric_rank, "metric_rank")
         if solver != "cached_lowrank":
             raise ValueError("metric_rank requires solver='cached_lowrank'.")
+    history_mode = cfg.QNG_HISTORY_MODE if history_mode is None else history_mode
+    if history_mode not in QNG_HISTORY_MODES:
+        raise ValueError(f"history_mode must be one of {QNG_HISTORY_MODES}.")
+    history_sample_every = _integer(
+        cfg.QNG_HISTORY_SAMPLE_EVERY if history_sample_every is None else history_sample_every,
+        "history_sample_every",
+    )
     store_qfim_history = (
         cfg.QNG_STORE_QFIM_HISTORY if store_qfim_history is None else store_qfim_history
     )
     if store_qfim_history is None:
-        store_qfim_history = solver == "exact"
+        store_qfim_history = history_mode == "full" and solver == "exact"
     if not isinstance(store_qfim_history, bool):
         raise ValueError("store_qfim_history must be True, False, or None.")
+    if history_mode == "compact" and store_qfim_history:
+        raise ValueError("store_qfim_history=True requires history_mode='full'.")
     tau_rho = _finite(cfg.QNG_TAU_RHO if tau_rho is None else tau_rho, "tau_rho", minimum=0.0)
     negative_eigenvalue_tolerance = _finite(
         cfg.QNG_NEGATIVE_EIGENVALUE_TOLERANCE
@@ -334,12 +345,16 @@ def run_qng_stage(
     ground_energy = float(np.linalg.eigvalsh(np.asarray(hamiltonian))[0])
     bank = ParameterBank(parameter_bank_dir, seed=parameter_seed, parameters_per_layer=60)
     shared_arrays = {
-        "schema_version": np.asarray(2, dtype=np.int64),
+        "schema_version": np.asarray(3 if history_mode == "compact" else 2, dtype=np.int64),
+        "history_mode": np.asarray(history_mode),
+        "history_sample_every": np.asarray(history_sample_every, dtype=np.int64),
         "optimizer": np.asarray("quantum_natural_gradient"),
         "circuit": np.asarray(circuit),
         "metric": np.asarray("SLD-QFIM"),
         "metric_normalization": np.asarray("F=4*g_FS for pure states; no rescaling"),
         "qfim_history_definition": np.asarray(
+            "not stored; recompute at saved theta_history_steps if needed"
+            if history_mode == "compact" else
             "unregularized metric used at update t; F(theta_s), s=metric_source_steps[t]; "
             "possibly SVD-truncated; reconstruct from gram_history if dense history omitted"
         ),
@@ -383,7 +398,6 @@ def run_qng_stage(
                 [trial_path.relative_to(path.parent).as_posix() for trial_path in row]
                 for row in trial_paths
             ]),
-            "energy_history": np.full(shape + (steps + 1,), np.nan, dtype=np.float64),
             "initial_energies": np.full(shape, np.nan, dtype=np.float64),
             "final_energies": np.full(shape, np.nan, dtype=np.float64),
             "optimization_seconds": np.full(shape, np.nan, dtype=np.float64),
@@ -392,6 +406,15 @@ def run_qng_stage(
             "time_to_target_seconds": np.full(shape, np.nan, dtype=np.float64),
             "completed": np.zeros(shape, dtype=np.bool_),
         }
+        if history_mode == "full":
+            summary["energy_history"] = np.full(shape + (steps + 1,), np.nan, dtype=np.float64)
+        else:
+            curve_shape = (len(layer_values), steps + 1)
+            summary["energy_mean_history"] = np.full(curve_shape, np.nan, dtype=np.float64)
+            summary["energy_std_history"] = np.full(curve_shape, np.nan, dtype=np.float64)
+            summary["energy_curve_count"] = np.zeros(len(layer_values), dtype=np.int64)
+            summary["energy_history_location"] = np.asarray("per-trial archives; see trial_archive_paths")
+            energy_m2 = np.zeros(curve_shape, dtype=np.float64)
         # Publish a fresh incomplete summary first: an interrupted rerun
         # must not leave a previous run's 'complete' summary in place.
         _save_archive(path, summary)
@@ -399,7 +422,8 @@ def run_qng_stage(
     print(
         f"[QNG] {circuit}, layers={list(layer_values)}, trials={len(trial_values)}, "
         f"steps={steps}, h={h_param}; metric=SLD-QFIM, keep={SYSTEM_WIRES}; "
-        f"solver={solver}, refresh={metric_refresh}, rank={metric_rank}, lambda={regularization}",
+        f"solver={solver}, refresh={metric_refresh}, rank={metric_rank}, lambda={regularization}; "
+        f"history={history_mode}",
         flush=True,
     )
     active_layer, active_trial = layer_values[0], trial_values[0]
@@ -427,10 +451,13 @@ def run_qng_stage(
                     regularization=regularization,
                     solver=solver, metric_refresh=metric_refresh, metric_rank=metric_rank,
                     store_qfim_history=store_qfim_history,
+                    history_mode=history_mode, sample_every=history_sample_every,
                 )
-                histories["energy_error_history"] = np.abs(histories["energy_history"] - ground_energy)
-                histories["history_bytes"] += histories["energy_error_history"].nbytes
-                reached = np.flatnonzero(histories["energy_error_history"] <= cfg.TOLERANCE)
+                energy_errors = np.abs(histories["energy_history"] - ground_energy)
+                if history_mode == "full":
+                    histories["energy_error_history"] = energy_errors
+                    histories["history_bytes"] += energy_errors.nbytes
+                reached = np.flatnonzero(energy_errors <= cfg.TOLERANCE)
                 histories["target_reached_step"] = np.asarray(reached[0] if reached.size else -1)
                 histories["time_to_target_seconds"] = np.asarray(
                     histories["elapsed_seconds_history"][reached[0]] if reached.size else np.nan,
@@ -448,7 +475,24 @@ def run_qng_stage(
                 initial_energy = float(histories["energy_history"][0])
                 final_energy = float(histories["energy_history"][-1])
                 if summary is not None:
-                    summary["energy_history"][layer_index, trial_index] = histories["energy_history"]
+                    if history_mode == "full":
+                        summary["energy_history"][layer_index, trial_index] = histories["energy_history"]
+                    else:
+                        # Welford accumulation avoids retaining or duplicating all trial curves.
+                        count = int(summary["energy_curve_count"][layer_index]) + 1
+                        curve = histories["energy_history"]
+                        mean = summary["energy_mean_history"][layer_index]
+                        if count == 1:
+                            mean[:] = curve
+                        else:
+                            delta = curve - mean
+                            mean += delta / count
+                            energy_m2[layer_index] += delta * (curve - mean)
+                        summary["energy_curve_count"][layer_index] = count
+                        summary["energy_std_history"][layer_index] = np.sqrt(
+                            np.maximum(energy_m2[layer_index] / count, 0.0)
+                        )
+                        del curve, mean
                     summary["initial_energies"][layer_index, trial_index] = initial_energy
                     summary["final_energies"][layer_index, trial_index] = final_energy
                     for statistic in (
@@ -460,12 +504,16 @@ def run_qng_stage(
                     _save_archive(path, summary)
                 # The summary holds only energy scalars/traces, never theta,
                 # derivative or F histories from completed trials.
-                del arrays, histories, theta0
+                del arrays, histories, theta0, energy_errors
                 print(
                     f"[QNG] E: {initial_energy:.12g} -> {final_energy:.12g}; "
                     f"saved {trial_path}", flush=True,
                 )
             del evaluate, rho_fn
+            # Different depths have different compiled shapes; release the old
+            # executables once all trials at this depth have been completed.
+            import jax
+            jax.clear_caches()
     except Exception as error:
         if summary is not None:
             summary["status"] = np.asarray("failed")
@@ -481,7 +529,8 @@ def run_qng_stage(
         raise
     if summary is not None:
         summary["status"] = np.asarray("complete")
-        summary["energy_mean_history"] = np.mean(summary["energy_history"], axis=1)
-        summary["energy_std_history"] = np.std(summary["energy_history"], axis=1)
+        if history_mode == "full":
+            summary["energy_mean_history"] = np.mean(summary["energy_history"], axis=1)
+            summary["energy_std_history"] = np.std(summary["energy_history"], axis=1)
         _save_archive(path, summary)
     return path

@@ -6,27 +6,26 @@ The configured default stage is ``qng``: a reduced-state SLD-QNG depth/trial swe
 Without --stage or --solver, QNG uses cached_woodbury (metric refresh: 20).
 Use --solver exact
 for the legacy dense solver, or --solver cached_lowrank --metric-rank 64 for SVD.
-Use --stage analysis to compute QFIM/HS and Hessian without training.
+Use --stage analysis to compute QFIM without training.
 QFIM reuses saved VQE parameter samples for optimization-path analysis;
-``--random-only`` skips that path and needs no VQE archive. Hessians are
-always independent of saved VQE/QFIM results. Each stage has its own file:
+``--random-only`` skips that path and needs no VQE archive.
+Each stage has its own file:
 
     python src/unitary_pqc/unitary_pqc_overparam_vqe.py --h-param 0.1
     python src/unitary_pqc/unitary_pqc_overparam_qfim.py --h-param 0.1
-    python src/unitary_pqc/unitary_pqc_overparam_hessian.py --h-param 0.1
     python src/unitary_pqc/unitary_pqc_overparam_qng.py --h-param 0.1 --layers 1 2 --num-runs 3
 
 Omitting --stage uses config_overparam.UNITARY_PQC_DEFAULT_STAGE.
 Multi-depth/multi-trial QNG uses the shared QNG_* settings unless CLI flags override
-them. Explicit --stage all runs the VQE/QFIM/Hessian sequence.
+them. Explicit --stage all runs VQE followed by QFIM.
 Training uses the shared VQE_EARLY_STOPPING_* settings in config_overparam.py;
 For every h, the defaults are a maximum of 10,000 updates (STEPS) with early
 stopping enabled; per-trial stopping metadata is saved.
-With --device auto (the default), VQE uses the available GPU and QFIM/HS
-and Hessian run on CPU. Windows uses the same configured WSL environment
+With --device auto (the default), VQE uses the available GPU and QFIM
+runs on CPU. Windows uses the same configured WSL environment
 as DPQC. Explicit --device cpu/gpu applies to every selected stage.
 Each layer has four Cartan blocks and 60 angles, with no feed-forward.
-VQE starts and random-point QFIM/HS/Hessian use the same saved trial/layer
+VQE starts and random-point QFIM use the same saved trial/layer
 parameter bank as reset-DPQC. Increasing depth preserves each trial's prefix.
 Results use figs/unitary_pqc/u3_cartan/h_<h>/, separate from legacy results.
 Historical numerical functions and result reads are available through lazy
@@ -64,7 +63,7 @@ def _stage_module(stage):
 
 
 def _launch_stage_subprocess(stage, args) -> int:
-    if stage not in ("vqe", "qfim", "hessian", "qng"):
+    if stage not in ("vqe", "qfim", "qng"):
         raise ValueError(f"Unsupported subprocess stage: {stage!r}")
     command = [
         sys.executable,
@@ -89,9 +88,9 @@ def _launch_stage_subprocess(stage, args) -> int:
 
 def _run_split_cli_pipeline(args) -> int:
     if args.stage == "all":
-        stages = ("vqe", "qfim", "hessian")
+        stages = ("vqe", "qfim")
     elif args.stage == "analysis":
-        stages = ("qfim", "hessian")
+        stages = ("qfim",)
     else:
         stages = (args.stage,)
     for stage in stages:
@@ -115,10 +114,10 @@ def run_unitary_pqc_overparam(
     *, h_param=None, vqe_batch_size=None, analysis_batch_size=None,
     parameter_seed=None, parameter_bank_dir=None,
 ) -> dict:
-    """Legacy in-process CPU API: train, then run all numerical analyses.
+    """Legacy in-process CPU API: train, then compute QFIM.
 
-    For analysis without training, call the separate qfim/hessian stage
-    functions or use the command-line launcher with --stage analysis. The
+    For analysis without training, call the separate QFIM stage function
+    or use the command-line launcher with --stage analysis. The
     configured CLI default is QNG. Use the CLI
     with --stage all for GPU training followed by CPU analyses in separate
     processes; this compatibility API retains its original CPU execution.
@@ -131,10 +130,6 @@ def run_unitary_pqc_overparam(
         parameter_seed=parameter_seed, parameter_bank_dir=parameter_bank_dir,
     )
     qfim_result = _stage_module("qfim").run_unitary_pqc_qfim_stage(
-        h_param=h_param, analysis_batch_size=analysis_batch_size, device="cpu",
-        parameter_seed=parameter_seed, parameter_bank_dir=parameter_bank_dir,
-    )
-    _stage_module("hessian").run_unitary_pqc_hessian_stage(
         h_param=h_param, analysis_batch_size=analysis_batch_size, device="cpu",
         parameter_seed=parameter_seed, parameter_bank_dir=parameter_bank_dir,
     )
@@ -164,13 +159,6 @@ _STAGE_EXPORTS = {
         "compute_hs_eigenvalue_history_by_layer",
         "run_random_qfim_analysis", "run_optimization_path_qfim_analysis",
         "run_unitary_pqc_qfim_stage",
-    },
-    "hessian": {
-        "make_energy_hessian_fn_for_layer",
-        "make_energy_hessian_eigvals_fn_for_layer",
-        "hessian_rank_and_condition_from_eigvals",
-        "make_hessian_analysis_batch_runner", "run_random_hessian_analysis",
-        "run_unitary_pqc_hessian_stage",
     },
 }
 

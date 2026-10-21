@@ -473,8 +473,6 @@ def _configure_reset_output_paths(module: ModuleType) -> Path:
         save_dir,
         energy_fig_dir,
         qfim_fig_dir,
-        figures_dir / "hessian",
-        figures_dir / "hs",
         numerical_results_dir,
         energy_results_dir,
         qfim_results_dir,

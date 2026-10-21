@@ -62,7 +62,7 @@ def run_unitary_pqc_hessian_stage(
 
 
 def make_energy_hessian_fn_for_layer(num_layers: int):
-    """Return the signed energy Hessian, symmetrized before storage."""
+    """Return the signed energy Hessian, symmetrized before reduction."""
     if __package__:
         from . import unitary_pqc_overparam_common as _common
     else:
@@ -113,11 +113,7 @@ def hessian_rank_and_condition_from_eigvals(eigvals: jnp.ndarray):
 
 
 def make_hessian_analysis_batch_runner(num_layers: int):
-    """Return rank, active-spectrum condition number, and the full Hessian.
-
-    Raw signed matrices permit threshold-free curvature analysis at plotting
-    time. Existing summary metrics are computed from the same matrix.
-    """
+    """Return signed spectra and entrywise sums, discarding each full matrix."""
     if __package__:
         from . import unitary_pqc_overparam_common as _common
     else:
@@ -126,10 +122,12 @@ def make_hessian_analysis_batch_runner(num_layers: int):
 
     def metrics_one(theta: jnp.ndarray):
         matrix = hessian_fn(theta)
-        rank_value, condition_number = hessian_rank_and_condition_from_eigvals(
-            _common.hermitian_eigvals_desc(matrix)
+        return (
+            _common.hermitian_eigvals_desc(matrix),
+            _common.jnp.sum(_common.jnp.square(_common.jnp.diag(matrix))),
+            _common.jnp.sum(_common.jnp.square(matrix)),
+            _common.jnp.sum(_common.jnp.abs(matrix)),
         )
-        return rank_value, condition_number, matrix
 
     return _common.jax.jit(_common.jax.vmap(metrics_one))
 
@@ -138,7 +136,7 @@ def run_random_hessian_analysis(
     *,
     analysis_batch_size: Optional[int] = None,
 ) -> str:
-    """Save signed Hessians at the same seeded random points used by QFIM."""
+    """Save compact Hessian data at the shared seeded QFIM parameter points."""
     if __package__:
         from . import unitary_pqc_overparam_common as _common
     else:
@@ -170,22 +168,21 @@ def run_random_hessian_analysis(
     _common.hessian_by_layer = {}
     _common.hessian_rank_by_layer = {}
     _common.hessian_condition_by_layer = {}
+    compact_arrays = {}
     _common._ensure_unitary_result_dirs()
     # tqdm: Layers (Hessian)
     for L in _common.tqdm(_common.qfim_layer_list, desc="Layers (Hessian)", unit="layer"):
-        _common.hessian_random_thetas_by_layer[L] = _common.get_parameter_bank().get(
+        theta_samples = _common.get_parameter_bank().get(
             L, _common.NUM_QFIM_SAMPLES,
         )
 
         # --------------------------
-        # Full signed energy Hessian at the same random points as the QFIM.
-        # Rank counts |lambda_i| >= the fixed QFIM rank threshold.  The
-        # condition number is max(|lambda_i|) / min(|lambda_i|) over that
-        # active spectrum and is NaN only when the rank is zero.
+        # Reduce each signed Hessian to its full spectrum and entrywise sums.
+        # Plotting derives rank and condition numbers at any chosen threshold.
         # --------------------------
         hessian_batch_runner = make_hessian_analysis_batch_runner(L)
-        hessian_ranks, hessian_conditions, hessian_matrices = _common._evaluate_analysis_in_batches(
-            _common.hessian_random_thetas_by_layer[L],
+        summaries = _common._evaluate_analysis_in_batches(
+            theta_samples,
             hessian_batch_runner,
             batch_size=effective_analysis_batch_size,
             description=(
@@ -193,19 +190,15 @@ def run_random_hessian_analysis(
                 f"batch={effective_analysis_batch_size})"
             ),
         )
-        _common.hessian_by_layer[L] = _common.np.asarray(
-            hessian_matrices, dtype=_common.NP_REAL_DTYPE
-        )
-        _common.hessian_rank_by_layer[L] = _common.np.asarray(
-            hessian_ranks,
-            dtype=_common.NP_INT_DTYPE,
-        )
-        _common.hessian_condition_by_layer[L] = _common.np.asarray(
-            hessian_conditions,
-            dtype=_common.NP_REAL_DTYPE,
-        )
+        for name, values in zip(
+            ("eigvals", "diagonal_square_sum", "curvature_square_sum", "abs_entry_sum"),
+            summaries,
+        ):
+            compact_arrays[f"L{int(L)}_{name}"] = _common.np.asarray(
+                values, dtype=_common.NP_REAL_DTYPE,
+            )
 
-        del hessian_batch_runner
+        del hessian_batch_runner, theta_samples, summaries
         _common._release_jax_compilation_cache()
 
     _common.save_npz_result(
@@ -238,24 +231,8 @@ def run_random_hessian_analysis(
             dtype=_common.NP_INT_DTYPE,
         ),
         hessian_matrix_definition=_common.np.asarray("d2 E(theta) / dtheta_i dtheta_j"),
-        **{
-            f"L{int(L)}_hessian": arr
-            for L, arr in _common.hessian_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_theta": _common.np.asarray(
-                _common.hessian_random_thetas_by_layer[L], dtype=_common.NP_REAL_DTYPE
-            )
-            for L in _common.hessian_by_layer
-        },
-        **{
-            f"L{int(L)}_rank": arr
-            for L, arr in _common.hessian_rank_by_layer.items()
-        },
-        **{
-            f"L{int(L)}_condition_number": arr
-            for L, arr in _common.hessian_condition_by_layer.items()
-        },
+        storage_mode=_common.np.asarray("spectrum_and_entrywise_sums"),
+        **compact_arrays,
     )
     return _common.os.path.join(_common.hessian_results_dir, "hessian_random_points.npz")
 
