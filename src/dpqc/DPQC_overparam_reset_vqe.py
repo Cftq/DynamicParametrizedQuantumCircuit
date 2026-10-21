@@ -2,9 +2,9 @@
 # coding: utf-8
 """Train the fixed-Rx(pi) reset-DPQC and save its VQE parameter histories.
 
-This is the training-only entry point. It does not compute QFIMs or Hessians.
-Run DPQC_overparam_reset_qfim.py and DPQC_overparam_reset_hessian.py separately
-for random-point analyses, or DPQC_overparam_reset_visualize.py to plot saved
+This is the training-only entry point. It does not compute QFIMs.
+Run DPQC_overparam_reset_qfim.py for random-point analyses,
+or DPQC_overparam_reset_visualize.py to plot saved
 results. Those commands never invoke this training program.
 
     python src/dpqc/DPQC_overparam_reset_vqe.py --h-param 0.1

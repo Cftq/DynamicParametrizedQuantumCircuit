@@ -83,14 +83,13 @@ def parse_stage_args(stage: str, argv=None):
     descriptions = {
         "vqe": "Train the Cartan Unitary-PQC and save optimization results only.",
         "qfim": "Compute Cartan QFIM without training.",
-        "hessian": "Compute Cartan Hessians independently of VQE and QFIM.",
         "qng": "Optimize Cartan depths and trials with the reduced-state SLD-QFIM.",
     }
     if stage not in descriptions:
         raise ValueError(f"Unsupported numerical stage: {stage!r}")
     parser = argparse.ArgumentParser(description=descriptions[stage])
     _add_stage_options(
-        parser, training=stage == "vqe", analysis=stage in ("qfim", "hessian"),
+        parser, training=stage == "vqe", analysis=stage == "qfim",
         qfim=stage == "qfim",
     )
     if stage == "qng":

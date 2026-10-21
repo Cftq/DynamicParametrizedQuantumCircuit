@@ -59,7 +59,7 @@ def _forward_arguments(argv, device, *, preserve_auto=False):
         else:
             forwarded.append(_linux_path(argument))
     # VQE auto selects the verified GPU. Multi-stage launchers preserve auto
-    # so their child stages can select CPU for QFIM/Hessian independently.
+    # so their child stages can select CPU for QFIM independently.
     selected = "gpu" if device == "auto" and not preserve_auto else device
     return forwarded + ["--device", selected]
 
@@ -76,7 +76,7 @@ JAX/Optax versions. DPQC_USE_WSL=0 explicitly selects native Windows Python.
         if device == "gpu":
             raise RuntimeError(
                 "Native Windows JAX cannot use CUDA. Configure the WSL GPU "
-                "environment with src/common/tools/setup_dpqc_gpu_wsl.py first."
+                "environment and its .dpqc-gpu-wsl.json configuration first."
             )
         return None
     config = json.loads(RUNTIME_CONFIG.read_text(encoding="utf-8"))

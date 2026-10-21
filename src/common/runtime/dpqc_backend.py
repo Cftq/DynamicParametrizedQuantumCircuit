@@ -90,10 +90,10 @@ def resolve_stage_device(device, stage):
     choices (including DPQC_DEVICE) override the per-stage automatic policy.
     Each numerical stage must run in a fresh process when devices differ.
     """
-    if stage not in ("vqe", "qfim", "hessian", "qng"):
+    if stage not in ("vqe", "qfim", "qng"):
         raise ValueError(f"Unsupported numerical stage: {stage!r}.")
     chosen = _device_name(device)
-    if chosen == "auto" and stage in ("qfim", "hessian", "qng"):
+    if chosen == "auto" and stage in ("qfim", "qng"):
         return "cpu"
     return chosen
 

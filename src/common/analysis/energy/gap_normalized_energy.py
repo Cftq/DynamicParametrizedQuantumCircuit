@@ -13,7 +13,7 @@ import shutil
 
 import numpy as np
 
-from common.analysis.hessian.hessian_curvature import hamiltonian_matrix_numpy
+from common.numerics.hamiltonian_numpy import hamiltonian_matrix_numpy
 
 
 DEFAULT_THRESHOLDS = (1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10)

@@ -120,63 +120,6 @@ def make_reduced_qfim_matrix_fn_for_layer_sequential(
     )
 
 
-def make_reduced_hs_matrix_fn_for_layer_sequential(
-    num_layers: int,
-    *,
-    keep_wires=None,
-    jvp_chunk: int = None,
-):
-    if __package__:
-        from . import unitary_pqc_overparam_common as _common
-    else:
-        import unitary_pqc_overparam_common as _common
-    if keep_wires is None:
-        keep_wires = _common.KEEP_WIRES
-    if jvp_chunk is None:
-        jvp_chunk = _common.RED_JVP_CHUNK
-    @_common.jax.jit
-    def rho_keep_fn(theta: jnp.ndarray) -> jnp.ndarray:
-        return _common._hermitian(
-            _common.rho_keep_sequential_unitary_pqc(
-                theta,
-                num_layers=num_layers,
-                keep_wires=keep_wires,
-            )
-        )
-
-    return _common.make_hilbert_schmidt_metric_fn(
-        rho_keep_fn,
-        jvp_chunk=jvp_chunk,
-    )
-
-
-def make_pure_full_hs_matrix_fn_for_layer(
-    num_layers: int,
-    *,
-    jvp_chunk: int = None,
-):
-    """HS tangent Gram matrix derived from the full pure-state QFIM.
-
-    For a normalized pure state, ``F_Q = 2 G_HS``.  Deriving the HS matrix
-    from the statevector QFIM avoids differentiating a 32x32 density matrix.
-    ``jvp_chunk`` remains in the signature for call compatibility.
-    """
-    if __package__:
-        from . import unitary_pqc_overparam_common as _common
-    else:
-        import unitary_pqc_overparam_common as _common
-    if jvp_chunk is None:
-        jvp_chunk = _common.RED_JVP_CHUNK
-    del jvp_chunk
-    pure_qfim_fn = make_pure_qfim_matrix_fn_for_layer(num_layers=num_layers)
-
-    @_common.jax.jit
-    def pure_hs(theta: jnp.ndarray) -> jnp.ndarray:
-        return 0.5 * pure_qfim_fn(theta)
-
-    return pure_hs
-
-
 def make_reduced_qfim_rank_fn_for_layer(
     num_layers: int,
     keep_wires=None,
@@ -259,61 +202,6 @@ def make_qfim_rank_fn_for_layer(
     return qfim_rank
 
 
-def make_hs_eigvals_fn_for_layer(
-    num_layers: int,
-    *,
-    keep_wires=None,
-    jvp_chunk: int = None,
-):
-    if __package__:
-        from . import unitary_pqc_overparam_common as _common
-    else:
-        import unitary_pqc_overparam_common as _common
-    if keep_wires is None:
-        keep_wires = _common.KEEP_WIRES
-    if jvp_chunk is None:
-        jvp_chunk = _common.RED_JVP_CHUNK
-    hs_fn = make_reduced_hs_matrix_fn_for_layer_sequential(
-        num_layers=num_layers,
-        keep_wires=keep_wires,
-        jvp_chunk=jvp_chunk,
-    )
-
-    @_common.jit
-    def hs_eigvals(theta: jnp.ndarray):
-        G = hs_fn(theta)
-        return _common.psd_eigvals_desc(G)
-
-    return hs_eigvals
-
-
-def make_hs_rank_fn_for_layer(
-    num_layers: int,
-    *,
-    keep_wires=None,
-    jvp_chunk: int = None,
-):
-    if __package__:
-        from . import unitary_pqc_overparam_common as _common
-    else:
-        import unitary_pqc_overparam_common as _common
-    if keep_wires is None:
-        keep_wires = _common.KEEP_WIRES
-    if jvp_chunk is None:
-        jvp_chunk = _common.RED_JVP_CHUNK
-    hs_eigvals_fn = make_hs_eigvals_fn_for_layer(
-        num_layers=num_layers,
-        keep_wires=keep_wires,
-        jvp_chunk=jvp_chunk,
-    )
-
-    @_common.jit
-    def hs_rank(theta: jnp.ndarray):
-        return _common.effective_rank_from_eigvals(hs_eigvals_fn(theta))
-
-    return hs_rank
-
-
 def _make_psd_analysis_batch_runner(matrix_fn):
     """Batch PSD-matrix rank, masked/raw spectrum, and threshold metrics."""
     if __package__:
@@ -364,41 +252,6 @@ def make_qfim_analysis_batch_runner(
         matrix_fn = make_pure_qfim_matrix_fn_for_layer(int(num_layers))
     elif representation == "reduced":
         matrix_fn = make_reduced_qfim_matrix_fn_for_layer_sequential(
-            num_layers=int(num_layers),
-            keep_wires=keep_wires,
-            jvp_chunk=jvp_chunk,
-        )
-    else:
-        raise ValueError("representation must be 'pure_full' or 'reduced'.")
-    if eigenvalues_only:
-        return _make_psd_eigenvalue_batch_runner(matrix_fn)
-    return _make_psd_analysis_batch_runner(matrix_fn)
-
-
-def make_hs_analysis_batch_runner(
-    num_layers: int,
-    *,
-    keep_wires=None,
-    jvp_chunk: int = None,
-    representation: str = "reduced",
-    eigenvalues_only: bool = False,
-):
-    """Create a fixed-shape HS ``jit(vmap(...))`` analysis runner."""
-    if __package__:
-        from . import unitary_pqc_overparam_common as _common
-    else:
-        import unitary_pqc_overparam_common as _common
-    if keep_wires is None:
-        keep_wires = _common.KEEP_WIRES
-    if jvp_chunk is None:
-        jvp_chunk = _common.RED_JVP_CHUNK
-    if representation == "pure_full":
-        matrix_fn = make_pure_full_hs_matrix_fn_for_layer(
-            num_layers=int(num_layers),
-            jvp_chunk=jvp_chunk,
-        )
-    elif representation == "reduced":
-        matrix_fn = make_reduced_hs_matrix_fn_for_layer_sequential(
             num_layers=int(num_layers),
             keep_wires=keep_wires,
             jvp_chunk=jvp_chunk,
@@ -463,74 +316,6 @@ def compute_qfim_eigenvalue_history_by_layer(
             batch_size=batch_size,
             description=(
                 f"QFIM eigenvalue batches ({representation}, L={L_int}, "
-                f"batch={_common._resolve_analysis_batch_size(batch_size)})"
-            ),
-        )
-        eigs_L = _common.np.asarray(eigs_flat, dtype=_common.NP_REAL_DTYPE).reshape(
-            (num_runs, num_times, num_params)
-        )
-
-        eigs_history_by_layer[L_int] = eigs_L
-
-        del batch_runner
-        _common._release_jax_compilation_cache()
-
-    return eigs_history_by_layer
-
-
-def compute_hs_eigenvalue_history_by_layer(
-    theta_samples_by_layer: dict,
-    layers,
-    *,
-    keep_wires=None,
-    jvp_chunk: int = None,
-    representation: str = "reduced",
-    batch_size: Optional[int] = None,
-):
-    if __package__:
-        from . import unitary_pqc_overparam_common as _common
-    else:
-        import unitary_pqc_overparam_common as _common
-    if keep_wires is None:
-        keep_wires = _common.KEEP_WIRES
-    if jvp_chunk is None:
-        jvp_chunk = _common.RED_JVP_CHUNK
-    eigs_history_by_layer = {}
-
-    for L in _common.tqdm(
-        layers,
-        desc="HS eigenvalue history along optimization path",
-        unit="layer",
-    ):
-        L_int = int(L)
-        if theta_samples_by_layer.get(L_int) is None:
-            continue
-
-        theta_samples = _common.np.asarray(
-            theta_samples_by_layer[L_int],
-            dtype=_common.NP_REAL_DTYPE,
-        )
-
-        if theta_samples.ndim != 3:
-            raise ValueError(
-                "theta_samples must have shape "
-                "(num_runs, num_sample_iters, num_params)."
-            )
-
-        num_runs, num_times, num_params = theta_samples.shape
-        batch_runner = make_hs_analysis_batch_runner(
-            num_layers=L_int,
-            keep_wires=keep_wires,
-            jvp_chunk=jvp_chunk,
-            representation=representation,
-            eigenvalues_only=True,
-        )
-        (eigs_flat,) = _common._evaluate_analysis_in_batches(
-            theta_samples.reshape((-1, num_params)),
-            batch_runner,
-            batch_size=batch_size,
-            description=(
-                f"HS eigenvalue batches ({representation}, L={L_int}, "
                 f"batch={_common._resolve_analysis_batch_size(batch_size)})"
             ),
         )

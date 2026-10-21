@@ -1,7 +1,7 @@
 """QNG depth/trial sweeps for the existing Cartan circuit state functions.
 
 This module stays lightweight until a stage is called. QNG uses its own
-archive and never configures or launches the VQE/QFIM/Hessian pipelines.
+archive and never configures or launches the VQE/QFIM pipelines.
 """
 
 from __future__ import annotations

@@ -112,41 +112,6 @@ def participation_effective_rank_from_eigvals(
     )
 
 
-def participation_effective_abs_rank_from_eigvals(
-    evals: jnp.ndarray,
-    *,
-    threshold: Optional[float] = None,
-    eps: float = 1e-30,
-    axis=None,
-) -> jnp.ndarray:
-    """Return thresholded participation rank using ``abs(evals)`` as weights.
-
-    This is the non-cancelling extension used for indefinite Hessians:
-
-        (sum |lambda|)^2 / sum |lambda|^2.
-
-    Only weights strictly larger than ``threshold`` contribute.  The project
-    QFIM rank threshold is used when ``threshold`` is omitted.
-    """
-    evals = _precision_array(evals)
-    weights = jnp.abs(jnp.real(evals))
-    threshold_jnp = rank_threshold_from_eigvals(weights, threshold=threshold)
-    weights = jnp.where(
-        weights > threshold_jnp,
-        weights,
-        jnp.zeros_like(weights),
-    )
-    weight_sum = jnp.sum(weights, axis=axis)
-    weight_sq_sum = jnp.sum(weights**2, axis=axis)
-    eps_jnp = jnp.asarray(eps, dtype=weights.dtype)
-    safe_weight_sq_sum = jnp.maximum(weight_sq_sum, eps_jnp)
-    return jnp.where(
-        weight_sq_sum > eps_jnp,
-        (weight_sum**2) / safe_weight_sq_sum,
-        0.0,
-    )
-
-
 def psd_eigvals(matrix: jnp.ndarray) -> jnp.ndarray:
     """Return clipped ascending eigenvalues of a Hermitian PSD matrix."""
     return jnp.clip(jnp.linalg.eigvalsh(hermitian(matrix)), a_min=0.0)
@@ -155,23 +120,6 @@ def psd_eigvals(matrix: jnp.ndarray) -> jnp.ndarray:
 def psd_eigvals_desc(matrix: jnp.ndarray) -> jnp.ndarray:
     """Return clipped descending eigenvalues of a Hermitian PSD matrix."""
     return psd_eigvals(matrix)[::-1]
-
-
-def hermitian_eigvals_desc(matrix: jnp.ndarray) -> jnp.ndarray:
-    """Return signed descending eigenvalues of a Hermitian matrix."""
-    evals = jnp.real(jnp.linalg.eigvalsh(hermitian(matrix)))
-    return evals[::-1]
-
-
-def effective_abs_rank_from_eigvals(
-    evals: jnp.ndarray,
-    *,
-    threshold: Optional[float] = None,
-) -> jnp.ndarray:
-    """Count signed eigenvalues whose absolute value exceeds the threshold."""
-    evals = _precision_array(evals)
-    threshold_jnp = rank_threshold_from_eigvals(evals, threshold=threshold)
-    return jnp.sum(jnp.abs(evals) > threshold_jnp)
 
 
 def matrix_rank_psd(
@@ -275,50 +223,6 @@ def mixed_state_qfim_from_rho_jvp(
     return 0.5 * (qfim_matrix + qfim_matrix.T)
 
 
-def hilbert_schmidt_metric_from_rho_jvp(
-    rho: jnp.ndarray,
-    rho_jvp,
-    theta: jnp.ndarray,
-    *,
-    jvp_chunk: int,
-) -> jnp.ndarray:
-    """
-    Hilbert-Schmidt tangent Gram matrix from rho(theta).
-
-    The matrix elements are
-
-        G_ij = Re Tr[(partial_i rho)(partial_j rho)].
-
-    The implementation symmetrizes density-matrix derivatives as Hermitian and
-    evaluates the equivalent Frobenius inner product
-    Re Tr[(partial_i rho)^dagger (partial_j rho)] for numerical stability.
-    """
-    ensure_jax_x64()
-    theta = jnp.asarray(theta)
-    if theta.dtype != jnp.dtype(REAL_DTYPE):
-        raise TypeError(
-            "theta must use float64 before jax.linearize constructs rho_jvp."
-        )
-    rho = hermitian(rho)
-    num_params = int(theta.shape[0])
-    dim_vec = int(rho.shape[0] * rho.shape[1])
-    eye = jnp.eye(num_params, dtype=theta.dtype)
-
-    blocks = []
-    for start in range(0, num_params, int(jvp_chunk)):
-        basis_block = eye[start : min(start + int(jvp_chunk), num_params), :]
-        drho_block = jax.vmap(rho_jvp)(basis_block)
-        drho_block = 0.5 * (
-            drho_block + jnp.conjugate(jnp.swapaxes(drho_block, 1, 2))
-        )
-        flat_block = jnp.reshape(drho_block, (basis_block.shape[0], dim_vec))
-        blocks.append(flat_block)
-
-    derivs_flat = jnp.concatenate(blocks, axis=0)
-    hs_matrix = jnp.real(derivs_flat @ jnp.conjugate(derivs_flat).T)
-    return 0.5 * (hs_matrix + hs_matrix.T)
-
-
 def make_mixed_state_qfim_fn(
     rho_fn,
     *,
@@ -341,25 +245,3 @@ def make_mixed_state_qfim_fn(
         )
 
     return qfim_mixed
-
-
-def make_hilbert_schmidt_metric_fn(
-    rho_fn,
-    *,
-    jvp_chunk: int,
-):
-    """Create G_ij = Re Tr[(partial_i rho)(partial_j rho)]."""
-    ensure_jax_x64()
-
-    def hs_metric(theta: jnp.ndarray) -> jnp.ndarray:
-        ensure_jax_x64()
-        theta = jnp.asarray(theta, dtype=REAL_DTYPE)
-        rho, rho_jvp = jax.linearize(rho_fn, theta)
-        return hilbert_schmidt_metric_from_rho_jvp(
-            rho,
-            rho_jvp,
-            theta,
-            jvp_chunk=jvp_chunk,
-        )
-
-    return hs_metric

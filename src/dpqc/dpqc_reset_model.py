@@ -2,7 +2,7 @@
 # coding: utf-8
 """Shared fixed-Rx(pi) reset-DPQC model, output paths, and archive metadata.
 
-Importing this module does not load or run VQE, QFIM, or Hessian calculations.
+Importing this module does not load or run VQE or QFIM calculations.
 Numerical dependencies are imported only when a stage explicitly requests them.
 The reset channel, 60 parameters per layer, and metadata schema are shared by
 the independent training and analysis entry points.

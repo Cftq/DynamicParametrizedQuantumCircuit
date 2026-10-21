@@ -14,9 +14,8 @@ Unitary-PQC と Reset-DPQC の共通処理を用途別にまとめています�
 | `numerics/` | Hamiltonian、QFIM、密度行列の計算 |
 | `analysis/energy/` | 保存済みエネルギー、収束、成功確率、heatmap |
 | `analysis/qfim/` | 保存済みQFIMのランク、log-determinant、スペクトル |
-| `analysis/hessian/` | 保存済みHessianの読み込み、曲率、統計、描画 |
 | `optimization_path/` | 保存済み最適化経路の追加計算・読み込み・描画 |
-| `tools/` | GPU環境構築、QFIMスペクトルの再描画 |
+| `tools/` | GPU依存パッケージ一覧、QFIMスペクトルの再描画 |
 | `docs/` | 個別機能の説明 |
 
 QFIM固有値の表示補助は `plot.py`、子プロセスの異常終了表示は

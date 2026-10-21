@@ -71,7 +71,7 @@ DPQC_VQE_OPTIMIZER = "adam"
 LEARNING_RATE = 1e-3
 TOLERANCE = 1e-2
 # At each depth and trial ID, both Cartan circuits start VQE and evaluate
-# random-point QFIM/HS/Hessian at exactly the same parameter vector.
+# random-point QFIM at exactly the same parameter vector.
 # Existing layer blocks are also reused when extending the circuit depth.
 # One stream per (PARAMETER_SEED, trial ID, layer), persisted in
 # figs/shared_parameters/u3_cartan/seed_<seed>/. CLI: --parameter-seed.
@@ -126,7 +126,7 @@ UNITARY_PQC_MAX_LAYER = MAX_LAYER
 UNITARY_PQC_DENSE_UNTIL_LAYER = DENSE_UNTIL_LAYER
 UNITARY_PQC_SPARSE_STEP = SPARSE_STEP
 
-# DPQC/reset random-point QFIM/Hessian analyses
+# DPQC/reset random-point QFIM analyses
 DPQC_QFIM_MAX_LAYER = MAX_LAYER
 DPQC_QFIM_DENSE_UNTIL_LAYER = DENSE_UNTIL_LAYER
 DPQC_QFIM_SPARSE_STEP = SPARSE_STEP
@@ -144,7 +144,7 @@ QFIM_SPARSE_STEP = SPARSE_STEP
 # ------------------------------------------------------------
 # QFIM numerical settings
 # ------------------------------------------------------------
-# Match VQE trial IDs and random QFIM/Hessian samples by default.
+# Match VQE trial IDs and random QFIM samples by default.
 NUM_QFIM_SAMPLES = NUM_RUNS
 QFIM_EFFECTIVE_RANK_THRESHOLD = 1e-12
 EIG_SUM_EPS = 1e-12
@@ -153,7 +153,7 @@ QFIM_SAMPLE_SEED_BASE = 0
 UNITARY_PQC_QFIM_SAMPLE_SEED_BASE = 123456
 PURE_QFIM_LAYER_THRESHOLD = 10
 RED_JVP_CHUNK = 16
-# Independent parameter points used by QFIM, HS, and Hessian analyses
+# Independent parameter points used by QFIM analyses
 # are evaluated with a fixed-shape ``jit(vmap(...))`` runner.  Keep this
 # smaller than VQE_BATCH_SIZE because derivative matrices grow quadratically
 # with the number of circuit parameters.

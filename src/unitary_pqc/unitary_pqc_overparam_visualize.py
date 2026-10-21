@@ -13,20 +13,7 @@ are handled independently by
 QFIM eigenvalue, Trace, and spectral-Shannon-entropy figures use the canonical
 unmasked spectra. Trace sums finite eigenvalues satisfying the inclusive fixed
 rank cutoff; entropy normalizes that active spectrum and uses the natural log.
-Normal visualization uses VQE and QFIM archives only; HS and Hessian results
-are not required or rendered. Optional ``--hessian-only`` processing of saved
-Hessian spectra and entrywise sums yields energy-width-normalized diagonal and total
-squared curvature, curvature effective rank, and negative-curvature fraction.
-These four quantities use all eigenvalues, without an effective-rank cutoff.
-Hessian output also includes the same statistics as reset-DPQC: participation
-rank, absolute spectral sum, signed trace, spectral Shannon entropy, matrix
-absolute-entry sum, threshold-count overlays, and signed/absolute per-layer
-spectra. Scalar summaries show mean +/- SEM, minimum, and maximum. Magnitude
-spectra define participation rank (strict cutoff) and entropy (inclusive
-cutoff); the signed trace uses all eigenvalues. Sampled values and definitions
-are saved in ``figures/hessian/hessian_statistics_random_points.npz``.
-Use ``--hessian-only`` to render a saved Hessian archive independently of
-VQE/QFIM results, without importing JAX, Optax, or the compute program.
+Visualization uses VQE and QFIM archives.
 Use ``--gap-normalized-only`` to beeswarm-plot saved final (E-E0)/Delta and
 plot success probabilities at epsilon = 1e-5 through 1e-10 using only the
 VQE energy archive.
@@ -49,7 +36,7 @@ and ``--qfim-logdet-kappa`` sets the positive scale (default: 1).
 Random-point QFIM rank figures count all eigenvalues at or above the selected
 threshold (default: QFIM_EFFECTIVE_RANK_THRESHOLD) and show mean +/- SEM,
 minimum, and maximum. Use ``--qfim-rank-only`` to render them independently
-of VQE, HS, Hessian, and optimization-path results from the saved raw spectra.
+of VQE and optimization-path results from the saved raw spectra.
 Use ``--qfim-spectrum-only`` for DPQC-style log10 eigenvalue histograms,
 natural-log variance, and minimum positive eigenvalues from those same spectra.
 The mean histogram averages unit-area trial densities on common bins, using
@@ -62,7 +49,6 @@ statistics are saved under ``figures/qfim/spectrum`` and included in normal
 visualization. The strict cutoff is ``lambda > QFIM_EFFECTIVE_RANK_THRESHOLD``.
 
     python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1
-    python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1 --hessian-only
     python src/unitary_pqc/unitary_pqc_overparam_visualize.py --h-param 0.1 --gap-normalized-only
 """
 from __future__ import annotations
@@ -161,14 +147,10 @@ def _parse_cli_args(argv=None):
         help="Render first-passage figures from saved VQE histories only.",
     )
     mode.add_argument(
-        "--hessian-only", action="store_true",
-        help="Render only saved random-point Hessian statistics; no recomputation.",
-    )
-    mode.add_argument(
         "--gap-normalized-only", action="store_true",
         help=(
             "Render final (E-E0)/gap and strict success probabilities from "
-            "saved VQE energies only; no training, QFIM, or Hessian required."
+            "saved VQE energies only; no training or QFIM required."
         ),
     )
     mode.add_argument(
@@ -232,19 +214,7 @@ def _parse_cli_args(argv=None):
         "--gap-figures-dir", type=Path, default=None,
         help="Optional figure output directory for --gap-normalized-only.",
     )
-    parser.add_argument(
-        "--hessian-results-dir", type=Path, default=None,
-        help="Optional numerical-results directory for --hessian-only.",
-    )
-    parser.add_argument(
-        "--hessian-figures-dir", type=Path, default=None,
-        help="Optional figure output directory for --hessian-only.",
-    )
     args = parser.parse_args(argv)
-    if not args.hessian_only and (
-        args.hessian_results_dir is not None or args.hessian_figures_dir is not None
-    ):
-        parser.error("Hessian directory overrides require --hessian-only.")
     if not args.gap_normalized_only and (
         args.gap_results_dir is not None or args.gap_figures_dir is not None
     ):
@@ -267,90 +237,6 @@ def _parse_cli_args(argv=None):
     return args
 
 
-def _render_unitary_hessian_result(
-    result, *, h_param, figures_dir, hamiltonian_matrix=None,
-):
-    """Render a validated unitary archive with the reset-DPQC definitions."""
-    from common.analysis.hessian.hessian_plot import (
-        _threshold_tex, plot_hessian_summary, save_hessian_statistic_figures,
-    )
-    from common.analysis.hessian.hessian_curvature import save_hessian_curvature_figures
-
-    figures_dir = Path(figures_dir)
-    threshold_tex = _threshold_tex(result["threshold"])
-    figure_paths = {}
-    for key, label, integer_ticks in (
-        ("rank", "Hessian rank", True),
-        ("condition", "Hessian condition number", False),
-    ):
-        filename = "rank" if key == "rank" else "condition_number"
-        label_separator = " " if integer_ticks else "\n"
-        figure_paths[key] = plot_hessian_summary(
-            result[f"{key}_by_layer"], result["layers"],
-            ylabel=rf"{label}{label_separator}($|\lambda_i| \geq {threshold_tex}$)",
-            title=f"{label} at {result['num_samples']} random parameter points",
-            outpath=figures_dir / f"hessian_{filename}_random_points.pdf",
-            lower_bound_zero=integer_ticks, integer_ticks=integer_ticks,
-            empty_message=(
-                None if integer_ticks else
-                "Condition number undefined\n(no active Hessian eigenvalues)"
-            ),
-        )
-    statistics, curvature = None, None
-    if result["eigenvalues_by_layer"]:
-        statistics = save_hessian_statistic_figures(
-            result, figures_dir=figures_dir,
-            count_thresholds=cfg.QFIM_PATH_EIGCOUNT_THRESHOLDS, h_param=h_param,
-        )
-        curvature = save_hessian_curvature_figures(
-            result["hessian_by_layer"], h_param=h_param, figures_dir=figures_dir,
-            hamiltonian_matrix=hamiltonian_matrix,
-            eigenvalues_by_layer=result["eigenvalues_by_layer"],
-            matrix_statistics_by_layer=result.get("matrix_statistics_by_layer"),
-        )
-        figure_paths.update(statistics["figure_paths"])
-        figure_paths.update(curvature["figure_paths"])
-    else:
-        warnings.warn(
-            "The saved Hessian archive contains only rank/condition summaries; "
-            "spectrum-dependent statistics and curvature figures require spectra "
-            "and entrywise sums. Refresh the archive with "
-            "unitary_pqc_overparam_hessian.py "
-            f"--h-param {h_param}.",
-            RuntimeWarning, stacklevel=2,
-        )
-    return {"figure_paths": figure_paths, "statistics": statistics, "curvature": curvature}
-
-
-def run_unitary_hessian_visualization(
-    *, h_param=None, results_dir=None, figures_dir=None,
-):
-    """Render saved Hessians independently of other result archives."""
-    from common.analysis.hessian.unitary_pqc_hessian_results import load_unitary_hessian_result
-
-    selected_h = _finite_float(str(cfg.H_PARAM if h_param is None else h_param))
-    save_dir = (
-        _SRC_DIR.parent / "figs" / ANSATZ_NAME / OUTPUT_VARIANT / f"h_{selected_h}"
-    )
-    results_dir = (
-        save_dir / "numerical_results" / "hessian" if results_dir is None
-        else Path(results_dir).expanduser().resolve()
-    )
-    figures_dir = (
-        save_dir / "figures" / "hessian" if figures_dir is None
-        else Path(figures_dir).expanduser().resolve()
-    )
-    result = load_unitary_hessian_result(
-        results_dir, expected_h_param=selected_h,
-        rank_threshold=float(cfg.QFIM_EFFECTIVE_RANK_THRESHOLD),
-    )
-    output = _render_unitary_hessian_result(
-        result, h_param=selected_h, figures_dir=figures_dir,
-    )
-    output.update(h_param=selected_h, save_dir=save_dir, hessian_fig_dir=figures_dir)
-    return output
-
-
 def run_unitary_gap_normalized_visualization(
     *, h_param=None, results_dir=None, figures_dir=None,
 ):
@@ -359,7 +245,7 @@ def run_unitary_gap_normalized_visualization(
     from common.analysis.energy.gap_normalized_energy import (
         save_gap_normalized_energy_outputs, spectral_gap_from_hamiltonian,
     )
-    from common.analysis.hessian.hessian_curvature import hamiltonian_matrix_numpy
+    from common.numerics.hamiltonian_numpy import hamiltonian_matrix_numpy
     from unitary_pqc_energy_results import load_unitary_final_energies
 
     selected_h = _finite_float(str(cfg.H_PARAM if h_param is None else h_param))
@@ -675,15 +561,6 @@ if __name__ == "__main__" and _CLI_ARGS.gap_normalized_only:
     raise SystemExit(0)
 
 
-if __name__ == "__main__" and _CLI_ARGS.hessian_only:
-    os.environ.setdefault("MPLBACKEND", "Agg")
-    _hessian_output = run_unitary_hessian_visualization(
-        h_param=_CLI_ARGS.h_param, results_dir=_CLI_ARGS.hessian_results_dir,
-        figures_dir=_CLI_ARGS.hessian_figures_dir,
-    )
-    print(f"Saved Hessian figures to: {_hessian_output['hessian_fig_dir']}")
-    raise SystemExit(0)
-
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -710,8 +587,6 @@ SUCCESS_PROBABILITY_FIGURE_THRESHOLDS = np.asarray(
 # Shared visual language: metric determines color; statistic determines line.
 METRIC_COLORS = {
     "qfim": "#0072B2",
-    "hs": "#D55E00",
-    "hessian": "#CC79A7",
     "energy": "#E69F00",
 }
 STATISTIC_LINESTYLES = {"mean": "-"}
@@ -725,7 +600,6 @@ QFIM_KEEP_LABELS = {
     "keep0123": "reduced keep=(0,1,2,3)",
     "keep01234": "pure full state keep=(0,1,2,3,4)",
 }
-HESSIAN_RANK_THRESHOLD = NP_REAL_DTYPE(upqc.QFIM_EFFECTIVE_RANK_THRESHOLD)
 
 
 def _load_npz_result_unchecked(inpath: str) -> dict:
@@ -830,7 +704,7 @@ def _load_required_result(
     )
     if not result_path.is_file():
         stage = {
-            "energy": "vqe", "qfim": "qfim", "hs": "qfim", "hessian": "hessian",
+            "energy": "vqe", "qfim": "qfim",
         }.get(result_path.parent.name, "compute")
         compute_script = _MODULE_DIR / f"unitary_pqc_overparam_{stage}.py"
         raise FileNotFoundError(
@@ -2501,39 +2375,6 @@ def _load_unitary_vqe_results(result: Optional[dict] = None) -> dict:
         upqc.success_rates_history[L] = np.mean(diffs <= upqc.tolerance, axis=0)
 
     return result
-
-
-def _load_random_hessian_results(
-    *,
-    expected_layers,
-    expected_num_samples: int,
-) -> None:
-    """Validate the archive and reuse its signed eigendecomposition."""
-    from common.analysis.hessian.unitary_pqc_hessian_results import load_unitary_hessian_result
-
-    result = load_unitary_hessian_result(
-        upqc.hessian_results_dir,
-        expected_h_param=upqc.h_param,
-        expected_layers=expected_layers,
-        expected_num_samples=expected_num_samples,
-        expected_seed_base=upqc.QFIM_SAMPLE_SEED_BASE,
-        rank_threshold=float(HESSIAN_RANK_THRESHOLD),
-    )
-    upqc.hessian_result = result
-    upqc.hessian_rank_by_layer = result["rank_by_layer"]
-    upqc.hessian_condition_by_layer = result["condition_by_layer"]
-    upqc.hessian_by_layer = result["hessian_by_layer"]
-    upqc.HESSIAN_RANK_THRESHOLD = result["threshold"]
-
-
-def _plot_random_hessian_results() -> None:
-    """Render the same Hessian statistics and spectra as reset-DPQC."""
-    output = _render_unitary_hessian_result(
-        upqc.hessian_result, h_param=upqc.h_param,
-        figures_dir=upqc.hessian_fig_dir, hamiltonian_matrix=upqc.H_matrix,
-    )
-    upqc.hessian_statistics_result = output["statistics"]
-    upqc.hessian_curvature_result = output["curvature"]
 
 
 def _load_random_qfim_results() -> None:

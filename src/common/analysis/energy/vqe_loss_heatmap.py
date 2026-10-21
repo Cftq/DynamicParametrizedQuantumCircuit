@@ -140,7 +140,7 @@ def run_saved_loss_heatmap_visualization(*, family, h_param, root=None):
     Uses archived depths, trial counts and step budgets, independently of the
     current training settings. Explicit unitary terminal energies are appended
     at their observed optimizer endpoint; legacy data keep their saved range.
-    No quantum runtime, training, QFIM or Hessian archive is needed.
+    No quantum runtime, training, QFIM archive is needed.
     """
     if family not in {"dpqc_reset", "unitary_pqc"}:
         raise ValueError("family must be 'dpqc_reset' or 'unitary_pqc'.")

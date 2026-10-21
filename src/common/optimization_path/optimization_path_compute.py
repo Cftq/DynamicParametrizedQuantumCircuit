@@ -1,10 +1,10 @@
 #!/usr/bin/env python
-"""Resume Reset-DPQC QFIM/Hessian spectra at saved VQE parameter checkpoints.
+"""Resume Reset-DPQC QFIM spectra at saved VQE parameter checkpoints.
 
 This analysis never trains a circuit or generates random parameters.  Each
 per-layer archive retains the complete original trial/checkpoint axes, with a
 ``completed`` mask distinguishing computed points from missing ones.  QFIM is
-the SLD metric of subsystem (0, 1, 2, 3); Hessian eigenvalues retain their signs.
+the SLD metric of subsystem (0, 1, 2, 3).
 Run this script in a fresh process when changing device.
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", choices=FAMILIES, default="dpqc_reset")
     parser.add_argument("--h-param", type=float, required=True)
-    parser.add_argument("--metric", choices=("qfim", "hessian"), required=True)
+    parser.add_argument("--metric", choices=("qfim",), default="qfim")
     parser.add_argument("--layers", type=_indices, help="Default: all saved VQE depths")
     parser.add_argument("--run-indices", type=_indices, help="Default: every original trial")
     parser.add_argument("--chunk-size", type=int, default=8,
@@ -124,9 +124,7 @@ def ranks_from_eigenvalues(eigenvalues, metric: str) -> np.ndarray:
     values = np.asarray(eigenvalues, dtype=np.float64)
     if not np.all(np.isfinite(values)):
         raise ValueError("Eigenspectrum contains nonfinite values")
-    if metric == "hessian":
-        values = np.abs(values)
-    elif metric != "qfim":
+    if metric != "qfim":
         raise ValueError(f"Unsupported metric: {metric}")
     return np.count_nonzero(values >= RANK_THRESHOLD, axis=-1).astype(np.int64)
 
@@ -211,94 +209,32 @@ def _bounded_qfim_features(rho_fn, *, chunk_size: int):
     return features
 
 
-def _bounded_qfim_matrix(rho_fn, *, chunk_size: int):
-    """The full parameter-space QFIM, retained for numerical comparisons."""
-    feature_fn = _bounded_qfim_features(rho_fn, chunk_size=chunk_size)
-    def qfim(theta):
-        features = feature_fn(theta)
-        matrix = features @ features.T
-        return 0.5 * (matrix + matrix.T)
-    return qfim
 
 
-def _reset_reduced_state4(theta, layer: int, *, model):
-    """Exact Reset state with the reinitialized centre eliminated algebraically.
 
-    The centre begins every layer in |0>.  Only the last pair (0, 4) touches
-    it, so that pair and the subsequent trace/reset equal the local Kraus
-    channel K_a = <a|U_(0,4)|0> on wire 0.  This retains all 60L coordinates
-    and the original circuit's four-qubit initial state.  We use this form
-    for the scalar energy/Hessian only: near-pure states make SLD inverse
-    weights sensitive to floating-point changes of state representation.
-    """
-    import jax
-    import jax.numpy as jnp
-    theta = jnp.asarray(theta, dtype=jnp.float64)
-    if theta.shape != (60 * layer,):
-        raise ValueError(f"Expected theta shape {(60 * layer,)}, got {theta.shape}")
-    initial = jnp.zeros((16, 16), dtype=jnp.complex128).at[0, 0].set(1.0)
-    reset = model.reset_model
 
-    def one_layer(rho, parameters):
-        blocks = parameters.reshape((4, 15))
-        for pair, block in zip(reset.LAYER_PAIRS[:3], blocks[:3]):
-            rho = model._apply_unitary(
-                rho, reset.unitary_block_matrix(block, jnp), pair, num_qubits=4,
-            )
-        unitary = reset.unitary_block_matrix(blocks[3], jnp).reshape((2, 2, 2, 2))
-        kraus = jnp.transpose(unitary[:, :, :, 0], (1, 0, 2))
-        output = jnp.einsum(
-            "aij,jrks,alk->irls", kraus, rho.reshape((2, 8, 2, 8)), kraus.conj(),
-        )
-        return output.reshape((16, 16)), None
-
-    state, _ = jax.lax.scan(one_layer, initial, theta.reshape((layer, 60)))
-    return (state + state.conj().T) * 0.5
 
 
 def make_spectrum_function(family: str, metric: str, layer: int, h_param: float, chunk_size: int):
-    """Return one compiled float64 spectrum evaluator for a fixed circuit depth."""
-    if family not in FAMILIES:
-        raise ValueError(f"Unsupported family: {family}")
+    """Compile a float64 QFIM spectrum using the shared circuit state map."""
+    if family not in FAMILIES or metric != "qfim":
+        raise ValueError("Only Reset-DPQC QFIM spectra are supported")
     import jax
     import jax.numpy as jnp
+    from common.runtime.qng_stage import make_circuit_density
     if not jax.config.x64_enabled:
         raise RuntimeError("Optimization-path analysis requires JAX float64")
-    for directory in (SRC_DIR / "common", SRC_DIR / "dpqc"):
-        if str(directory) not in sys.path:
-            sys.path.insert(0, str(directory))
-    import dpqc_reset_hessian_runtime as model
-    if metric == "qfim":
-        rho_fn = jax.jit(lambda theta: model.reduced_state(theta, layer, "dpqc_reset"))
-        feature_fn = _bounded_qfim_features(rho_fn, chunk_size=chunk_size)
-    else:
-        hamiltonian = model.hamiltonian4(h_param)
-        def energy(theta):
-            rho = _reset_reduced_state4(theta, layer, model=model)
-            return jnp.real(jnp.einsum("ij,ji->", hamiltonian, rho))
-        hvp_chunk = model.make_hessian_vector_chunk_function(energy)
-        parameters, width = 60 * layer, min(chunk_size, 60 * layer)
-        chunks = (parameters + width - 1) // width
-        def matrix_fn(theta):
-            def chunk(index):
-                directions = jax.nn.one_hot(index * width + jnp.arange(width), parameters, dtype=theta.dtype)
-                return hvp_chunk(theta, directions)
-            rows = jax.lax.map(chunk, jnp.arange(chunks)).reshape((-1, parameters))[:parameters]
-            return 0.5 * (rows + rows.T)
+    rho_fn = jax.jit(make_circuit_density("reset", layers=layer))
+    feature_fn = _bounded_qfim_features(rho_fn, chunk_size=chunk_size)
 
     @jax.jit
     def spectrum(theta):
-        if metric == "qfim":
-            features = feature_fn(theta)
-            parameters, coordinates = features.shape
-            # B B.T and B.T B have identical nonzero eigenvalues. Retain the
-            # full parameter-space spectrum by padding its exact null space.
-            gram = features.T @ features if parameters > coordinates else features @ features.T
-            values = jnp.linalg.eigvalsh(0.5 * (gram + gram.T))[::-1]
-            return jnp.pad(jnp.clip(values, min=0.0), (0, max(0, parameters - coordinates)))
-        matrix = matrix_fn(theta)
-        values = jnp.linalg.eigvalsh(0.5 * (matrix + matrix.T))[::-1]
-        return values
+        features = feature_fn(theta)
+        parameters, coordinates = features.shape
+        # Both Gram spaces have the same nonzero spectrum. Keep all 60L modes.
+        gram = features.T @ features if parameters > coordinates else features @ features.T
+        values = jnp.linalg.eigvalsh(0.5 * (gram + gram.T))[::-1]
+        return jnp.pad(jnp.clip(values, min=0.0), (0, max(0, parameters - coordinates)))
     return spectrum
 
 
@@ -338,12 +274,12 @@ def run_analysis(args) -> list[Path]:
                 run_indices=np.arange(saved["num_runs"], dtype=np.int64),
                 num_runs=np.int64(saved["num_runs"]), steps=np.int64(saved["steps"]),
                 rank_threshold=np.float64(RANK_THRESHOLD),
-                rank_rule="lambda >= threshold" if args.metric == "qfim" else "abs(lambda) >= threshold",
+                rank_rule="lambda >= threshold",
                 kept_wires=np.asarray((0, 1, 2, 3), dtype=np.int64),
                 eigenvalue_sum_cutoff=np.float64(EIG_SUM_EPS),
                 eigenvalue_order="descending_signed",
                 precision="float64/complex128", device=args.device, chunk_size=np.int64(args.chunk_size),
-                kernel="sld_linearize_lax_map" if args.metric == "qfim" else "chunked_forward_over_reverse_hvp_lax_map",
+                kernel="sld_linearize_lax_map",
             )
             destination = output / f"{args.metric}_optimization_path_L{layer}.npz"
             payload = load_checkpoint(destination, metadata, theta.shape)

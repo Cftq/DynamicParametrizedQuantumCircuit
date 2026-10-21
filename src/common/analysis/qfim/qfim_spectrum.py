@@ -8,7 +8,7 @@ Histograms use common bins in log10 space and normalize each sample to unit
 area before taking an equally weighted sample mean and sample SD. The QFIM
 mean line is the probability density itself, so its integral remains one.
 An empty trial makes this mean undefined unless exclusion is requested
-explicitly (used by the Hessian diagnostics).
+explicitly when needed.
 A separate histogram pools every retained eigenvalue across all samples at
 each layer, using the same bins and normalization by its own peak density.
 """
@@ -288,7 +288,7 @@ def _plot_spectrum_outputs(
     histogram_probability_density=False,
     histogram_show_std=True,
 ):
-    """Draw the shared QFIM/Hessian summaries without changing their data."""
+    """Draw the shared QFIM summaries without changing their data."""
     from common.plot import new_fig_ax, save_fig
     from matplotlib import colormaps
 
