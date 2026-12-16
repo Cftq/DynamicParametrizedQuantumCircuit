@@ -208,7 +208,7 @@ def run_qng_stage(
     Trials run sequentially, reusing one derivative evaluator per depth.
     Compact histories (the configured default) keep scalar learning curves
     and sparse parameter checkpoints, never F/Gram/gradient/direction histories.
-    Full histories are an explicit opt-in; exact saves dense F, fast solvers
+    Full histories are an explicit opt-in; exact/diagonal save dense F, Gram solvers
     save Gram snapshots unless store_qfim_history=True. A compact sweep keeps
     online mean/std energy curves and references to each trial's energy curve,
     without duplicating all trial curves in memory or in the summary.
@@ -222,7 +222,7 @@ def run_qng_stage(
     to state/derivative evaluation; NumPy/SciPy spectral algebra/solves use CPU.
     """
     from common import config_overparam as cfg
-    from common.runtime.qng_cli import QNG_SOLVERS, QNG_HISTORY_MODES
+    from common.runtime.qng_cli import QNG_SOLVERS, QNG_HISTORY_MODES, normalize_qng_solver
     from common.runtime.qng_selection import resolve_qng_selection
 
     if circuit not in ("unitary", "reset"):
@@ -240,13 +240,13 @@ def run_qng_stage(
         cfg.QNG_REGULARIZATION if regularization is None else regularization,
         "regularization", minimum=0.0, strict=True,
     )
-    solver = cfg.QNG_SOLVER if solver is None else solver
+    solver = normalize_qng_solver(cfg.QNG_SOLVER if solver is None else solver)
     if solver not in QNG_SOLVERS:
         raise ValueError(f"solver must be one of {QNG_SOLVERS}.")
     metric_refresh = _integer(
         cfg.QNG_METRIC_REFRESH if metric_refresh is None else metric_refresh, "metric_refresh",
     )
-    if solver in ("exact", "woodbury"):
+    if solver in ("exact", "woodbury", "diagonal"):
         metric_refresh = 1
     metric_rank = cfg.QNG_METRIC_RANK if metric_rank is _UNSET else metric_rank
     if metric_rank is not None:
@@ -264,7 +264,7 @@ def run_qng_stage(
         cfg.QNG_STORE_QFIM_HISTORY if store_qfim_history is None else store_qfim_history
     )
     if store_qfim_history is None:
-        store_qfim_history = history_mode == "full" and solver == "exact"
+        store_qfim_history = history_mode == "full" and solver in ("exact", "diagonal")
     if not isinstance(store_qfim_history, bool):
         raise ValueError("store_qfim_history must be True, False, or None.")
     if history_mode == "compact" and store_qfim_history:
@@ -350,11 +350,17 @@ def run_qng_stage(
         "history_sample_every": np.asarray(history_sample_every, dtype=np.int64),
         "optimizer": np.asarray("quantum_natural_gradient"),
         "circuit": np.asarray(circuit),
-        "metric": np.asarray("SLD-QFIM"),
-        "metric_normalization": np.asarray("F=4*g_FS for pure states; no rescaling"),
+        "metric": np.asarray("diagonal SLD-QFIM" if solver == "diagonal" else "SLD-QFIM"),
+        "metric_normalization": np.asarray(
+            "F_ii=4*(g_FS)_ii for pure states; no rescaling"
+            if solver == "diagonal" else "F=4*g_FS for pure states; no rescaling"
+        ),
         "qfim_history_definition": np.asarray(
             "not stored; recompute at saved theta_history_steps if needed"
             if history_mode == "compact" else
+            "unregularized diag(F_ii(theta_t)) used at update t; offdiagonals are zero; "
+            "dense diagonal history stored only when store_qfim_history=True"
+            if solver == "diagonal" else
             "unregularized metric used at update t; F(theta_s), s=metric_source_steps[t]; "
             "possibly SVD-truncated; reconstruct from gram_history if dense history omitted"
         ),
@@ -363,7 +369,11 @@ def run_qng_stage(
         "metric_rank": np.asarray(-1 if metric_rank is None else metric_rank, dtype=np.int64),
         "metric_rank_definition": np.asarray("requested SVD rank; -1 means no truncation"),
         "store_qfim_history": np.asarray(store_qfim_history),
-        "update_rule": np.asarray("solve(F + regularization*I, gradient); theta_next=theta-learning_rate*direction"),
+        "update_rule": np.asarray(
+            "direction_i=gradient_i/(F_ii+regularization); theta_next=theta-learning_rate*direction"
+            if solver == "diagonal" else
+            "solve(F + regularization*I, gradient); theta_next=theta-learning_rate*direction"
+        ),
         "keep_wires": np.asarray(SYSTEM_WIRES, dtype=np.int64),
         "basis_order": np.asarray("|q0 q1 q2 q3>; q0 most significant bit"),
         "state_dimension": np.asarray(16, dtype=np.int64),

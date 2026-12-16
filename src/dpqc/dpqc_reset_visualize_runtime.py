@@ -4,7 +4,9 @@
 
 The public entry point is DPQC_overparam_reset_visualize.py. This module owns
 its plotting implementation so visualization does not depend on the original
-DPQC scripts. Saved-data modes need NumPy and Matplotlib only.
+DPQC scripts. Ordinary plots also include keep0123 purity, evaluating states
+with JAX only when matching saved purities are unavailable. Fresh Hessian
+analysis remains opt-in and runs through the reset Hessian entry point.
 """
 
 
@@ -12,6 +14,7 @@ import argparse
 import math
 import os
 import sys
+import subprocess
 import warnings
 from pathlib import Path
 from typing import Optional, Tuple
@@ -63,6 +66,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be a nonnegative integer")
+    return parsed
+
+
 def _comma_separated_ints(value: str) -> tuple[int, ...]:
     try:
         parsed = tuple(int(item.strip()) for item in value.split(","))
@@ -84,9 +94,10 @@ def _comma_separated_ints(value: str) -> tuple[int, ...]:
 def _parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Visualize the VQE/QFIM results saved by "
+            "Visualize the VQE/QFIM/Hessian results saved by "
             "DPQC_overparam_reset_compute.py for one Hamiltonian parameter h. "
             "Run from the same project directory with the same --h-param. "
+            "Saved random-point Hessians are optional and reused when present."
         )
     )
     parser.add_argument(
@@ -141,8 +152,8 @@ def _parse_cli_args(argv=None):
         action="store_true",
         help="Do not render any QFIM trace figures.",
     )
-    visualization_mode = parser.add_mutually_exclusive_group()
-    visualization_mode.add_argument(
+    hessian_mode = parser.add_mutually_exclusive_group()
+    hessian_mode.add_argument(
         "--loss-heatmap-only", action="store_true",
         help=(
             "Render step-versus-layer heatmaps of trial-mean energy and "
@@ -150,26 +161,40 @@ def _parse_cli_args(argv=None):
             "quantum runtime or numerical recalculation is needed."
         ),
     )
-    visualization_mode.add_argument(
+    hessian_mode.add_argument(
         "--convergence-only", action="store_true",
         help="Render first-passage figures from saved VQE histories only.",
     )
-    visualization_mode.add_argument(
+    hessian_mode.add_argument(
         "--qfim-logdet-only",
         action="store_true",
         help=(
             "Plot mean log det(I + kappa F) versus layers using saved random-point "
-            "QFIM spectra only; no VQE or quantum runtime is needed."
+            "QFIM spectra only; no VQE, Hessian, or quantum runtime is needed."
         ),
     )
-    visualization_mode.add_argument(
+    hessian_mode.add_argument(
         "--gap-normalized-only",
         action="store_true",
         help=(
             "Plot final (E-E0)/gap and strict success probabilities at "
             "1e-3 through 1e-10 from saved VQE histories only; "
-            "no training, QFIM, or quantum runtime is needed."
+            "no training, QFIM, Hessian, or quantum runtime is needed."
         ),
+    )
+    hessian_mode.add_argument(
+        "--hessian-only",
+        action="store_true",
+        help=(
+            "Compute/load random-point Hessians and render only their QFIM-style "
+            "statistics, spectra, and normalized curvature figures. "
+            "This path does not require TensorCircuit."
+        ),
+    )
+    hessian_mode.add_argument(
+        "--with-hessian",
+        action="store_true",
+        help="Run the Hessian workflow after the existing energy/QFIM figures.",
     )
     parser.add_argument(
         "--qfim-logdet-kappa",
@@ -178,13 +203,72 @@ def _parse_cli_args(argv=None):
         metavar="KAPPA",
         help="Positive kappa for the saved-QFIM log-determinant metric (default: 1).",
     )
-    visualization_mode.add_argument("--qfim-spectrum-only", action="store_true")
-    visualization_mode.add_argument("--optimization-path-rank-only", action="store_true")
+    parser.add_argument(
+        "--reuse-hessian-results",
+        action="store_true",
+        help="Render the existing random-point Hessian result without recomputing.",
+    )
+    parser.add_argument(
+        "--hessian-results-dir",
+        type=Path,
+        default=None,
+        help="Optional Hessian numerical-results directory.",
+    )
+    parser.add_argument(
+        "--hessian-figures-dir",
+        type=Path,
+        default=None,
+        help="Optional Hessian figure output directory.",
+    )
+    parser.add_argument(
+        "--hessian-layers",
+        type=_comma_separated_ints,
+        default=None,
+        help="Comma-separated layers to analyze (default: QFIM layer schedule).",
+    )
+    parser.add_argument(
+        "--hessian-rank-threshold",
+        type=_positive_float,
+        default=float(cfg.QFIM_EFFECTIVE_RANK_THRESHOLD),
+        help=(
+            "Positive absolute-eigenvalue threshold for Hessian rank, condition "
+            "number, participation rank, absolute trace, and entropy, "
+            "applied to saved matrices at plot time "
+            "(default: QFIM_EFFECTIVE_RANK_THRESHOLD)."
+        ),
+    )
+    parser.add_argument(
+        "--hessian-num-samples",
+        type=_positive_int,
+        default=int(cfg.NUM_QFIM_SAMPLES),
+        help=(
+            "Number of random parameter points per layer "
+            f"(default: {int(cfg.NUM_QFIM_SAMPLES)})."
+        ),
+    )
+    parser.add_argument(
+        "--hessian-seed-base",
+        type=_nonnegative_int,
+        default=int(cfg.PARAMETER_SEED),
+        help="Shared parameter-bank seed for explicit Hessian computation.",
+    )
+    parser.add_argument(
+        "--hessian-hvp-chunk-size",
+        type=_positive_int,
+        default=8,
+        help="Number of Hessian-vector products per compiled batch (default: 8).",
+    )
+    hessian_mode.add_argument("--qfim-spectrum-only", action="store_true")
+    hessian_mode.add_argument("--hessian-spectrum-only", action="store_true")
+    hessian_mode.add_argument("--optimization-path-rank-only", action="store_true")
     parser.add_argument("--skip-optimization-path-rank", action="store_true")
     parser.add_argument("--qfim-spectrum-layers", type=_comma_separated_ints)
     parser.add_argument("--qfim-spectrum-bins", type=_positive_int, default=50)
     parser.add_argument("--qfim-spectrum-results-dir", type=Path)
     parser.add_argument("--qfim-spectrum-figures-dir", type=Path)
+    parser.add_argument("--hessian-spectrum-layers", type=_comma_separated_ints)
+    parser.add_argument("--hessian-spectrum-bins", type=_positive_int, default=50)
+    parser.add_argument("--parameter-bank-dir", type=Path)
     args = parser.parse_args(argv)
     if not args.qfim_spectrum_only and (
         args.qfim_spectrum_results_dir is not None
@@ -194,6 +278,196 @@ def _parse_cli_args(argv=None):
     if args.optimization_path_rank_only and args.skip_optimization_path_rank:
         parser.error("--optimization-path-rank-only cannot be used with --skip-optimization-path-rank.")
     return args
+
+
+# ============================================================
+# Random-parameter Hessian rank and condition-number analysis
+# ============================================================
+
+_HESSIAN_RANK_THRESHOLD = float(cfg.QFIM_EFFECTIVE_RANK_THRESHOLD)
+
+
+def _hessian_h_tag(value: float) -> str:
+    return f"{float(value):.12g}"
+
+
+def _resolve_hessian_paths(args):
+    """Resolve the random-point Hessian results and figure output dirs."""
+    from dpqc_reset_model import reset_output_dir
+
+    h_root = reset_output_dir(args.h_param)
+    results_dir = (
+        h_root / "numerical_results" / "hessian"
+        if args.hessian_results_dir is None
+        else Path(args.hessian_results_dir).expanduser().resolve()
+    )
+    figures_dir = (
+        h_root / "figures" / "hessian"
+        if args.hessian_figures_dir is None
+        else Path(args.hessian_figures_dir).expanduser().resolve()
+    )
+    return results_dir, figures_dir
+
+
+def _load_random_hessian_result(
+    results_dir: Path,
+    *,
+    expected_h_param: float,
+    requested_layers=None,
+    expected_output_family: str = "dpqc_reset",
+    rank_threshold: float | None = None,
+):
+    """Derive plotting quantities from saved matrices, or load legacy summaries."""
+    from common.analysis.hessian.hessian_results import load_random_hessian_result
+
+    return load_random_hessian_result(
+        results_dir,
+        expected_h_param=expected_h_param,
+        requested_layers=requested_layers,
+        expected_output_family=expected_output_family,
+        rank_threshold=(
+            _HESSIAN_RANK_THRESHOLD if rank_threshold is None else rank_threshold
+        ),
+    )
+
+
+def _hessian_threshold_tex(threshold: float) -> str:
+    exponent = int(math.floor(math.log10(float(threshold))))
+    mantissa = float(threshold) / (10.0**exponent)
+    if math.isclose(mantissa, 1.0, rel_tol=0.0, abs_tol=1e-12):
+        return rf"10^{{{exponent}}}"
+    return rf"{mantissa:g}\times 10^{{{exponent}}}"
+
+
+def _plot_random_hessian_summary(
+    values_by_layer: dict,
+    layers,
+    *,
+    ylabel: str,
+    title: str,
+    outpath: Path,
+    lower_bound_zero: bool,
+    empty_message: str | None = None,
+) -> Path:
+    """Plot random-point summaries using the shared QFIM figure style."""
+    from common.analysis.hessian.hessian_plot import plot_hessian_summary
+
+    return plot_hessian_summary(
+        values_by_layer, layers, ylabel=ylabel, title=title, outpath=outpath,
+        lower_bound_zero=lower_bound_zero, integer_ticks=lower_bound_zero,
+        empty_message=empty_message,
+    )
+
+
+def visualize_hessian_results(
+    results_dir: Path,
+    figures_dir: Path,
+    *,
+    expected_h_param: float,
+    layers=None,
+    expected_output_family: str = "dpqc_reset",
+    rank_threshold: float | None = None,
+    spectrum_layers=None,
+    spectrum_bins=50,
+):
+    """Render QFIM-style Hessian statistics and normalized curvature figures."""
+    result = _load_random_hessian_result(
+        results_dir,
+        expected_h_param=expected_h_param,
+        requested_layers=layers,
+        expected_output_family=expected_output_family,
+        rank_threshold=rank_threshold,
+    )
+    threshold_tex = _hessian_threshold_tex(result["threshold"])
+    figures_dir = Path(figures_dir)
+    rank_path = _plot_random_hessian_summary(
+        result["rank_by_layer"],
+        result["layers"],
+        ylabel=rf"Hessian rank ($|\lambda_i| \geq {threshold_tex}$)",
+        title=(
+            f"Hessian rank at {result['num_samples']} random parameter points"
+        ),
+        outpath=figures_dir / "hessian_rank_random_points.pdf",
+        lower_bound_zero=True,
+    )
+    condition_path = _plot_random_hessian_summary(
+        result["condition_by_layer"],
+        result["layers"],
+        ylabel=(
+            "Hessian condition number\n"
+            rf"($|\lambda_i| \geq {threshold_tex}$)"
+        ),
+        title=(
+            "Hessian condition number at "
+            f"{result['num_samples']} random parameter points"
+        ),
+        outpath=figures_dir / "hessian_condition_number_random_points.pdf",
+        lower_bound_zero=False,
+        empty_message="Condition number undefined\n(no active Hessian eigenvalues)",
+    )
+    if result["hessian_by_layer"]:
+        from common.analysis.hessian.hessian_curvature import save_hessian_curvature_figures
+        from common.analysis.hessian.hessian_plot import save_hessian_statistic_figures
+
+        save_hessian_statistic_figures(
+            result,
+            figures_dir=figures_dir,
+            count_thresholds=cfg.QFIM_PATH_EIGCOUNT_THRESHOLDS,
+            h_param=expected_h_param,
+        )
+        save_hessian_curvature_figures(
+            result["hessian_by_layer"],
+            h_param=expected_h_param,
+            figures_dir=figures_dir,
+            eigenvalues_by_layer=result["eigenvalues_by_layer"],
+        )
+        _save_hessian_spectrum(
+            result, figures_dir=figures_dir,
+            histogram_layers=spectrum_layers, bins=spectrum_bins,
+        )
+    else:
+        print(
+            "Skipping spectrum-dependent Hessian statistics and curvature figures: "
+            f"{result['path']} contains only legacy rank/condition summaries. "
+            "Re-run the Hessian compute stage to save full matrices; "
+            "these quantities cannot be recovered from rank/condition summaries.",
+            flush=True,
+        )
+    print(
+        "Hessian visualization: saved available statistical figures to "
+        f"{figures_dir}",
+        flush=True,
+    )
+    return rank_path, condition_path
+
+
+def run_hessian_workflow(args):
+    """Compute/reuse Hessian matrices and derive the summary plots."""
+    results_dir, figures_dir = _resolve_hessian_paths(args)
+    if not args.reuse_hessian_results:
+        command = [
+            sys.executable, str(_MODULE_DIR / "DPQC_overparam_reset_hessian.py"),
+            "--h-param", repr(float(args.h_param)),
+            "--output-dir", str(results_dir),
+            "--num-samples", str(int(args.hessian_num_samples)),
+            "--parameter-seed", str(int(args.hessian_seed_base)),
+            "--hvp-chunk-size", str(int(args.hessian_hvp_chunk_size)),
+        ]
+        if args.hessian_layers is not None:
+            command.extend(("--layers", ",".join(map(str, args.hessian_layers))))
+        if getattr(args, "parameter_bank_dir", None) is not None:
+            command.extend(("--parameter-bank-dir", str(args.parameter_bank_dir)))
+        subprocess.run(command, check=True, shell=False)
+    return visualize_hessian_results(
+        results_dir,
+        figures_dir,
+        expected_h_param=float(args.h_param),
+        layers=args.hessian_layers,
+        expected_output_family=str(args.output_family),
+        rank_threshold=getattr(args, "hessian_rank_threshold", None),
+        spectrum_layers=getattr(args, "hessian_spectrum_layers", None),
+        spectrum_bins=getattr(args, "hessian_spectrum_bins", 50),
+    )
 
 
 def _load_gap_normalized_vqe_archive(archive_path, *, expected_h_param):
@@ -332,7 +606,7 @@ def run_gap_normalized_energy_workflow(args):
         save_gap_normalized_energy_outputs,
         spectral_gap_from_hamiltonian,
     )
-    from common.numerics.hamiltonian_numpy import hamiltonian_matrix_numpy
+    from common.analysis.hessian.hessian_curvature import hamiltonian_matrix_numpy
 
     selected_h = float(args.h_param)
     family = "dpqc_reset"
@@ -428,6 +702,33 @@ def run_qfim_spectrum_workflow(args):
         )
     print(f"Saved random-point QFIM spectrum figures to: {figures_dir}")
     return outputs
+
+
+def _save_hessian_spectrum(result, *, figures_dir, histogram_layers=None, bins=50):
+    from common.analysis.hessian.hessian_spectrum import compute_hessian_spectrum_statistics, save_hessian_spectrum_outputs
+
+    statistics = compute_hessian_spectrum_statistics(
+        result["eigenvalues_by_layer"], threshold=result["threshold"],
+        histogram_layers=histogram_layers, bins=bins,
+    )
+    return save_hessian_spectrum_outputs(
+        statistics, output_dir=Path(figures_dir) / "spectrum",
+        metadata={"path": str(result["path"].resolve()), "output_family": "dpqc_reset"},
+    )
+
+
+def run_hessian_spectrum_workflow(args):
+    """Derive magnitude spectra from saved matrices without Hessian computation."""
+    results_dir, figures_dir = _resolve_hessian_paths(args)
+    result = _load_random_hessian_result(
+        results_dir, expected_h_param=float(args.h_param),
+        requested_layers=args.hessian_layers, expected_output_family="dpqc_reset",
+        rank_threshold=args.hessian_rank_threshold,
+    )
+    return _save_hessian_spectrum(
+        result, figures_dir=figures_dir,
+        histogram_layers=args.hessian_spectrum_layers, bins=args.hessian_spectrum_bins,
+    )
 
 
 def run_optimization_path_rank_workflow(args, *, allow_missing=False, allow_stale=False):
@@ -1489,6 +1790,7 @@ def run_saved_visualization(args):
 
     energy_fig_dir = os.path.join(save_dir, "figures", "energy")
     qfim_fig_dir = os.path.join(save_dir, "figures", "qfim")
+    qfim_abs_entry_sum_dir = os.path.join(qfim_fig_dir, "abs_entry_sum")
     qfim_trace_dir = os.path.join(qfim_fig_dir, "qfim_trace")
     qfim_eigs_dir = os.path.join(qfim_fig_dir, "qfim_eigs")
     qfim_eigs_dir_red4 = os.path.join(qfim_eigs_dir, "reduced_keep_0123")
@@ -1588,6 +1890,7 @@ def run_saved_visualization(args):
         save_dir,
         energy_fig_dir,
         qfim_fig_dir,
+        qfim_abs_entry_sum_dir,
         qfim_eigs_dir,
         qfim_eigs_dir_red4,
         qfim_eigs_dir_red5,
@@ -1646,8 +1949,13 @@ def run_saved_visualization(args):
         vqe_optimization_results, vqe_layer_list,
         num_runs=num_runs, optimizer_steps=steps,
     )
+    from common.analysis.energy.optimization_trajectory_heatmaps import save_vqe_trajectory_heatmaps
     from common.analysis.energy.vqe_loss_heatmap import run_saved_loss_heatmap_visualization
 
+    save_vqe_trajectory_heatmaps(
+        vqe_optimization_results, family="dpqc_reset", save_dir=save_dir,
+        energy_traces_by_layer=energy_traces_by_layer,
+    )
     run_saved_loss_heatmap_visualization(family="dpqc_reset", h_param=args.h_param)
     stopping_outputs = write_stopping_outputs(
         stopping_metadata, energy_fig_dir,
@@ -2124,6 +2432,8 @@ def run_saved_visualization(args):
     )
 
     qfim_random_points_results = load_npz_result(qfim_random_points_result_path)
+    from common.tools.plot_random_point_purity import analyze_archive as plot_random_point_purity
+    plot_random_point_purity(qfim_random_points_result_path, output_family, h_param, keep_key, reuse_saved=True)
     qfim_num_random_samples = int(
         np.asarray(
             qfim_random_points_results.get(
@@ -2880,6 +3190,7 @@ def run_saved_visualization(args):
         return x, means, sems
 
 
+
     def _threshold_tex(threshold: float) -> str:
         threshold = float(threshold)
 
@@ -3337,7 +3648,7 @@ def run_saved_visualization(args):
         ylabel="Mean elementwise absolute sum",
         title=rf"QFIM elementwise-absolute-sum mean $\pm$ SEM vs Layers ({keep_label}) at {qfim_num_random_samples} random points",
         outpath=os.path.join(
-            qfim_fig_dir,
+            qfim_abs_entry_sum_dir,
             f"qfim_abs_entry_sum_mean_errorbar_{keep_key}.pdf",
         ),
         label=r"$\sum_{i,j} |F_{ij}|$",
@@ -3586,7 +3897,7 @@ def run_saved_visualization(args):
                         "random points"
                     ),
                     outpath=os.path.join(
-                        qfim_fig_dir,
+                        qfim_abs_entry_sum_dir,
                         f"qfim_abs_entry_sum_mean_errorbar_{keep_key_5}.pdf",
                     ),
                     label=r"$\sum_{i,j} |F_{ij}|$",
@@ -3785,6 +4096,31 @@ def run_saved_visualization(args):
     render_qfim_keep01234_core_figures()
 
 
+    if args.with_hessian:
+        run_hessian_workflow(args)
+    else:
+        # Ordinary visualization only reads saved Hessians. Explicit Hessian
+        # workflow flags retain their existing compute/reuse behavior.
+        _saved_hessian_dir, _saved_hessian_figures_dir = _resolve_hessian_paths(args)
+        if (_saved_hessian_dir / "hessian_random_points.npz").is_file():
+            visualize_hessian_results(
+                _saved_hessian_dir,
+                _saved_hessian_figures_dir,
+                expected_h_param=float(args.h_param),
+                layers=args.hessian_layers,
+                expected_output_family=str(args.output_family),
+                rank_threshold=args.hessian_rank_threshold,
+                spectrum_layers=args.hessian_spectrum_layers,
+                spectrum_bins=args.hessian_spectrum_bins,
+            )
+        else:
+            print(
+                "VQE/QFIM visualization complete. No optional saved "
+                f"random-point Hessian results for {output_family} "
+                f"in {_saved_hessian_dir}.",
+                flush=True,
+            )
+
     print(f"Visualized Hamiltonian parameter h: {h_param}")
     print(f"Saved figures to: {save_dir}")
 
@@ -3810,10 +4146,14 @@ def main(argv=None):
         run_optimization_path_rank_workflow(args)
     elif args.qfim_spectrum_only:
         run_qfim_spectrum_workflow(args)
+    elif args.hessian_spectrum_only:
+        run_hessian_spectrum_workflow(args)
     elif args.qfim_logdet_only:
         run_qfim_logdet_workflow(args)
     elif args.gap_normalized_only:
         run_gap_normalized_energy_workflow(args)
+    elif args.hessian_only:
+        run_hessian_workflow(args)
     else:
         return run_saved_visualization(args)
     return 0

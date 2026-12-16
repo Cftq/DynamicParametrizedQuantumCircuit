@@ -37,6 +37,27 @@ python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1
 
 保存先は従来どおり `figs/` 以下です。
 
+## エネルギー図の保存先
+
+両回路とも `figs/<回路>/u3_cartan/h_<h>/figures/energy/` の下を
+図の種類ごとに分けます。通常描画・専用描画モード・補助プログラムで共通です。
+
+| サブフォルダ | 保存内容 |
+| --- | --- |
+| `history/` | 損失・勾配ノルム・エネルギー誤差の履歴 |
+| `final_energy/` | 最終エネルギー誤差の分布・beeswarm |
+| `best_energy/` | 試行ごとの最小記録エネルギーと成功確率 |
+| `success_probability/` | 最終エネルギーの成功率・閾値別成功確率 |
+| `gap_normalized/` | ギャップ規格化した誤差と成功確率 |
+| `convergence/` | 初回到達step・未到達割合・累積到達割合 |
+| `heatmap/` | step・層数ごとの平均損失・絶対誤差 |
+| `stopping/` | 実際の停止stepと早期停止の統計 |
+| `parameters/` | 最終パラメータ間の距離 |
+
+図に併設するNPZも同じサブフォルダに保存します。
+学習履歴や解析入力の `numerical_results/energy/` の配置は共通です。
+分類規則は `analysis/energy/output_paths.py` にまとめています。
+
 ## 補助機能の実行
 
 移動した補助プログラムを個別に実行する場合は、次のパスを使ってください。

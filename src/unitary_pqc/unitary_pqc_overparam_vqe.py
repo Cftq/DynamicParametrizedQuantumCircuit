@@ -97,14 +97,16 @@ def make_vqe_batch_runner(
     optimizer,
     early_stopping=None,
     return_stop_info=False,
+    record_purity=False,
 ):
     """Build parallel Unitary-PQC VQE runs with independent stopping.
 
     The trace convention intentionally matches the historical Unitary-PQC
     archive: index ``t`` stores energy/gradient data at ``theta_t`` before the
     corresponding optimizer update, while ``theta_final`` is the terminal
-    state (``theta_steps`` when the full budget is used). After convergence,
-    subsequent history and sample slots repeat the terminal state.
+    state (``theta_steps`` when the full budget is used). With ``record_purity``,
+    the runner appends purity and includes the endpoint in all three traces.
+    After convergence, subsequent history and sample slots repeat the terminal state.
     """
     if __package__:
         from . import unitary_pqc_overparam_common as _common
@@ -121,7 +123,7 @@ def make_vqe_batch_runner(
         sample_iterations,
     )
     return make_early_stopping_batch_runner(
-        energy_fn=_common.make_energy_fn_for_layer(current_layer),
+        energy_fn=_common.make_energy_fn_for_layer(current_layer, record_purity=record_purity),
         wrap_fn=_common.wrap_to_pi,
         optimizer=optimizer,
         num_steps=num_steps,
@@ -130,8 +132,9 @@ def make_vqe_batch_runner(
             EarlyStoppingConfig.from_config(_common.cfg)
             if early_stopping is None else early_stopping
         ),
-        history_includes_endpoint=False,
+        history_includes_endpoint=record_purity,
         return_stop_info=return_stop_info,
+        record_auxiliary=record_purity,
     )
 
 
@@ -230,15 +233,23 @@ def run_vqe_optimization(
     _common.figures_dir = _common.os.path.join(_common.save_dir, "figures")
     _common.energy_fig_dir = _common.os.path.join(_common.figures_dir, "energy")
     _common.qfim_fig_dir = _common.os.path.join(_common.figures_dir, "qfim")
+    _common.hs_fig_dir = _common.os.path.join(_common.figures_dir, "hs")
+    _common.hessian_fig_dir = _common.os.path.join(_common.figures_dir, "hessian")
     _common.circuit_dir = _common.os.path.join(_common.save_dir, "optimized_circuits")
     _common.numerical_results_dir = _common.os.path.join(_common.save_dir, "numerical_results")
     _common.energy_results_dir = _common.os.path.join(_common.numerical_results_dir, "energy")
     _common.qfim_results_dir = _common.os.path.join(_common.numerical_results_dir, "qfim")
+    _common.hs_results_dir = _common.os.path.join(_common.numerical_results_dir, "hs")
+    _common.hessian_results_dir = _common.os.path.join(_common.numerical_results_dir, "hessian")
     _common.qfim_eigs_dir = _common.os.path.join(_common.qfim_fig_dir, "eigs")
     _common.qfim_eigs_pure_dir = _common.os.path.join(_common.qfim_eigs_dir, "pure_full")
     _common.qfim_eigs_reduced_0123_dir = _common.os.path.join(_common.qfim_eigs_dir, "reduced_keep_0123")
     _common.qfim_rank_dir = _common.os.path.join(_common.qfim_fig_dir, "rank")
     _common.qfim_rank_random_dir = _common.os.path.join(_common.qfim_rank_dir, "random_points")
+    _common.hs_eigs_dir = _common.os.path.join(_common.hs_fig_dir, "eigs")
+    _common.hs_eigs_reduced_0123_dir = _common.os.path.join(_common.hs_eigs_dir, "reduced_keep_0123")
+    _common.hs_rank_dir = _common.os.path.join(_common.hs_fig_dir, "rank")
+    _common.hs_rank_random_dir = _common.os.path.join(_common.hs_rank_dir, "random_points")
     _common._ensure_unitary_result_dirs()
 
     _common.optimizer = optax.adam(learning_rate=_common.lr)
@@ -252,6 +263,7 @@ def run_vqe_optimization(
     _common.final_theta_wrapped_rmsdist_by_layer = {}  # L -> (num_runs,) array of d_theta(theta_final, theta_ref)
 
     _common.energy_traces_by_layer = {}
+    _common.purity_traces_by_layer = {}
     _common.grad_norm_traces_by_layer = {}  # L -> (num_runs, steps) gradient-norm traces
     _common.stop_steps_by_layer = {}
     _common.stopped_early_by_layer = {}
@@ -283,11 +295,8 @@ def run_vqe_optimization(
             optimizer=_common.optimizer,
             early_stopping=early_stopping,
             return_stop_info=True,
+            record_purity=True,
         )
-        # Keep final-energy evaluation within the configured device batch size.
-        evaluate_final_energy = _common.jax.jit(_common.jax.vmap(
-            _common.make_energy_fn_for_layer(current_layer)
-        ))
 
         # The same trial/layer blocks initialize every depth and numerical
         # stage; all parameters, including the inherited prefix, are trained.
@@ -318,10 +327,7 @@ def run_vqe_optimization(
                 theta_batch, valid_count = _pad_vqe_theta_batch(
                     theta_batch, effective_batch_size,
                 )
-            batch_outputs = run_vqe_batch(theta_batch)
-            host_outputs = _common.jax.device_get((
-                *batch_outputs, evaluate_final_energy(batch_outputs[0]),
-            ))
+            host_outputs = _common.jax.device_get(run_vqe_batch(theta_batch))
             for parts, values, dtype in zip(output_parts, host_outputs, output_dtypes):
                 parts.append(
                     _common.np.asarray(
@@ -332,35 +338,35 @@ def run_vqe_optimization(
 
         (
             theta_final_data,
-            energy_data,
-            gradnorm_data,
+            energy_history,
+            gradnorm_history,
             theta_sample_data,
             stop_steps_data,
             stopped_early_data,
-            final_energies,
+            purity_history,
         ) = (
             _common.np.concatenate(parts, axis=0)
             for parts in output_parts
         )
         expected_shapes = (
             (_common.num_runs, num_total_params),
-            (_common.num_runs, _common.steps),
-            (_common.num_runs, _common.steps),
+            (_common.num_runs, _common.steps + 1),
+            (_common.num_runs, _common.steps + 1),
             (_common.num_runs, _common.sample_iters.size, num_total_params),
             (_common.num_runs,),
             (_common.num_runs,),
-            (_common.num_runs,),
+            (_common.num_runs, _common.steps + 1),
         )
         actual_shapes = tuple(
             array.shape
             for array in (
                 theta_final_data,
-                energy_data,
-                gradnorm_data,
+                energy_history,
+                gradnorm_history,
                 theta_sample_data,
                 stop_steps_data,
                 stopped_early_data,
-                final_energies,
+                purity_history,
             )
         )
         if actual_shapes != expected_shapes:
@@ -369,8 +375,12 @@ def run_vqe_optimization(
                 f"{actual_shapes} != {expected_shapes}."
             )
 
-        # The historical trace ends before the final optimizer update. Evaluate
-        # the actual terminal parameters for final statistics and best-run choice.
+        # Preserve the pre-update energy and gradient archive convention.
+        # Purity includes the terminal state corresponding to final_energies.
+        energy_data = energy_history[:, :-1]
+        gradnorm_data = gradnorm_history[:, :-1]
+        final_energies = energy_history[:, -1]
+        _common.purity_traces_by_layer[current_layer] = purity_history
         _common.final_energies_by_layer[current_layer] = final_energies
         _common.stop_steps_by_layer[current_layer] = stop_steps_data
         _common.stopped_early_by_layer[current_layer] = stopped_early_data
@@ -428,7 +438,7 @@ def run_vqe_optimization(
         _common.final_stats["mean_energy"].append(_common.np.mean(final_energies))
         _common.final_stats["std_energy"].append(_common.np.std(final_energies))
 
-        del run_vqe_batch, evaluate_final_energy
+        del run_vqe_batch
         _common._release_jax_compilation_cache()
 
     _common.save_unitary_vqe_results()

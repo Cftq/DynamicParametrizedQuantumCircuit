@@ -26,7 +26,7 @@ python src/common/analysis/energy/best_energy.py --success-only
 python src/common/analysis/energy/best_energy.py --success-only --family dpqc_reset --h-param 0.5
 ```
 
-各条件の `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/` に次の2ファイルを保存する。
+各条件の `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/best_energy/` に次の2ファイルを保存する。
 
 - `success_probability_multiple_tolerances_best_recorded_energy.pdf`
 - `success_probability_multiple_tolerances_best_recorded_energy.npz`

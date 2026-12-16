@@ -1,8 +1,9 @@
-"""Single-trial QNG with the full, unnormalised reduced-state SLD-QFIM.
+"""Single-trial QNG with the unnormalised reduced-state SLD-QFIM.
 
-Only the density-matrix function is differentiated by JAX. Spectral algebra
-and the regularised solve use NumPy float64/complex128 on the host, outside
-autodiff; neither the eigenvectors nor the QFIM are differentiated.
+Only the density-matrix function is differentiated by JAX. The density
+eigendecomposition and regularised updates use NumPy float64/complex128 on
+the host, outside autodiff. Diagonal tangent contractions run on the selected
+JAX device; neither the eigenvectors nor the QFIM are differentiated.
 """
 
 from __future__ import annotations
@@ -115,6 +116,39 @@ def sld_qfim(
     rho, eigenvalues, eigenvectors = _density_spectrum(rho, tolerance)
     derivatives = _derivative_array(derivatives, rho.shape[0])
     return _qfim_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho)
+
+
+def _qfim_diagonal_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho):
+    """Contract each tangent with itself, never forming parameter pairs."""
+    sums = eigenvalues[:, None] + eigenvalues[None, :]
+    weights = np.zeros_like(sums)
+    np.divide(2.0, sums, out=weights, where=sums > tau_rho)
+    in_eigenbasis = eigenvectors.conj().T @ derivatives @ eigenvectors
+    diagonal = np.einsum(
+        "iab,ab,iab->i", in_eigenbasis.conj(), weights, in_eigenbasis,
+    ).real
+    diagonal = np.asarray(diagonal, dtype=np.float64)
+    if not np.all(np.isfinite(diagonal)):
+        raise FloatingPointError("SLD-QFIM diagonal contains non-finite values.")
+    return diagonal
+
+
+def sld_qfim_diagonal(
+    rho, derivatives, *, tau_rho=1e-12, negative_eigenvalue_tolerance=1e-12,
+):
+    """Return only F_ii, using the full SLD-QFIM's cutoff and normalization.
+
+    Computes ``sum_ab 2*abs((U.H @ D_i @ U)[a,b])**2/(p[a]+p[b])``
+    over included spectral pairs. No off-diagonal parameter pairs, Gram
+    factor or P-by-P metric are constructed.
+    """
+    tau_rho = _nonnegative(tau_rho, "tau_rho")
+    tolerance = _nonnegative(
+        negative_eigenvalue_tolerance, "negative_eigenvalue_tolerance",
+    )
+    rho, eigenvalues, eigenvectors = _density_spectrum(rho, tolerance)
+    derivatives = _derivative_array(derivatives, rho.shape[0])
+    return _qfim_diagonal_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho)
 
 
 def _gram_from_spectrum(derivatives, eigenvalues, eigenvectors, tau_rho):
@@ -250,7 +284,7 @@ def make_qng_evaluator(
     rho_fn, hamiltonian, *, tau_rho=1e-12,
     negative_eigenvalue_tolerance=1e-12, jvp_chunk=8,
 ):
-    """Build a reusable dense/Gram evaluator and current-energy AD evaluator.
+    """Build reusable dense/Gram/diagonal and current-energy AD evaluators.
 
     ``rho_fn`` must be JAX differentiable and return the reduced state in
     the same computational basis as the fixed ``hamiltonian``. Derivative
@@ -258,8 +292,10 @@ def make_qng_evaluator(
     Calling the result preserves the original dense API; ``.gram(theta)``
     returns A instead of F, and ``.value_and_grad(theta)`` uses reverse-mode
     AD without density tangents or metric construction. ``.value(theta)``
-    only evaluates the state/energy. The host spectral algebra is deliberately
-    outside JIT/autodiff, so invalid density spectra raise normal exceptions.
+    only evaluates the state/energy. The host density eigendecomposition is
+    deliberately outside JIT/autodiff, so invalid spectra raise normal exceptions.
+    ``.diagonal(theta)`` contracts each JVP chunk immediately into F_ii and
+    the energy gradient, retaining neither all tangents nor a Gram factor.
     """
     ensure_jax_x64()
     tau_rho = _nonnegative(tau_rho, "tau_rho")
@@ -302,6 +338,34 @@ def make_qng_evaluator(
         derivatives = derivatives.reshape((-1,) + rho.shape)[:count]
         return rho, derivatives
 
+    @jax.jit
+    def diagonal_and_gradient(theta, eigenvectors, weights):
+        # Spectral data are supplied by the same host eigensolver as dense F;
+        # only rho(theta) is differentiated. Map outputs contain two scalars
+        # per parameter, rather than a density tangent for every parameter.
+        _, rho_jvp = jax.linearize(density, theta)
+        count = theta.shape[0]
+        chunk = min(jvp_chunk, count)
+
+        def contract_block(block):
+            indices = block * chunk + jnp.arange(chunk)
+            directions = jax.nn.one_hot(indices, count, dtype=jnp.float64)
+            derivatives = jax.vmap(rho_jvp)(directions)
+            derivatives = 0.5 * (
+                derivatives + jnp.conjugate(jnp.swapaxes(derivatives, 1, 2))
+            )
+            in_eigenbasis = eigenvectors.conj().T @ derivatives @ eigenvectors
+            diagonal = jnp.real(jnp.einsum(
+                "iab,ab,iab->i", in_eigenbasis.conj(), weights, in_eigenbasis,
+            ))
+            gradient = jnp.real(jnp.einsum("ab,iba->i", hamiltonian_jax, derivatives))
+            return diagonal, gradient
+
+        diagonal, gradient = jax.lax.map(
+            contract_block, jnp.arange((count + chunk - 1) // chunk),
+        )
+        return diagonal.reshape(-1)[:count], gradient.reshape(-1)[:count]
+
     def validate_state(rho):
         rho, eigenvalues, eigenvectors = _density_spectrum(rho, tolerance)
         if rho.shape != hamiltonian.shape:
@@ -338,6 +402,35 @@ def make_qng_evaluator(
     def gram(theta):
         return evaluate_metric(theta, dense=False)
 
+    def diagonal(theta):
+        ensure_jax_x64()
+        theta = _theta_array(theta)
+        started = perf_counter()
+        # Evaluate/validate the state before constructing spectral weights.
+        # Re-evaluating density inside the JVP runner keeps its linearization
+        # local to one compiled call and its tangent storage bounded by chunk.
+        energy, rho = state_and_energy(jnp.asarray(theta, dtype=jnp.float64))
+        rho, eigenvalues, eigenvectors = validate_state(rho)
+        sums = eigenvalues[:, None] + eigenvalues[None, :]
+        weights = np.zeros_like(sums)
+        np.divide(2.0, sums, out=weights, where=sums > tau_rho)
+        qfim_diagonal, gradient = diagonal_and_gradient(
+            jnp.asarray(theta, dtype=jnp.float64),
+            jnp.asarray(eigenvectors), jnp.asarray(weights),
+        )
+        qfim_diagonal = _array(qfim_diagonal, "qfim_diagonal")
+        gradient = _array(gradient, "gradient")
+        energy = np.float64(energy)
+        if not np.isfinite(energy):
+            raise FloatingPointError("Energy is non-finite.")
+        return {
+            "rho": rho, "energy": energy, "gradient": gradient,
+            "qfim_diagonal": qfim_diagonal, "rho_eigenvalues": eigenvalues,
+            # The streamed contractions share their JVP execution; account
+            # for that whole operation as metric time, as on refresh steps.
+            "gradient_seconds": 0.0, "metric_seconds": perf_counter() - started,
+        }
+
     def value_and_grad(theta):
         ensure_jax_x64()
         theta = _theta_array(theta)
@@ -364,11 +457,11 @@ def make_qng_evaluator(
 
     warmed = set()
 
-    def warmup(theta, *, metric=True, gradient=False, value=True):
+    def warmup(theta, *, metric=True, gradient=False, value=True, diagonal=False):
         """Compile once per shape and synchronize warmup outside timed updates."""
         theta = jnp.asarray(_theta_array(theta), dtype=jnp.float64)
         functions = []
-        if metric:
+        if metric and not diagonal:
             functions.append(("derivatives", state_and_derivatives))
         if gradient:
             functions.append(("gradient", state_energy_gradient))
@@ -386,9 +479,25 @@ def make_qng_evaluator(
             jax.block_until_ready(compiled(theta))
             warmup_seconds += perf_counter() - started
             warmed.add(signature)
+        if metric and diagonal:
+            signature = ("diagonal", theta.shape)
+            if signature not in warmed:
+                dimension = hamiltonian.shape[0]
+                arguments = (
+                    theta, jnp.eye(dimension, dtype=jnp.complex128),
+                    jnp.ones((dimension, dimension), dtype=jnp.float64),
+                )
+                started = perf_counter()
+                compiled = diagonal_and_gradient.lower(*arguments).compile()
+                compile_seconds += perf_counter() - started
+                started = perf_counter()
+                jax.block_until_ready(compiled(*arguments))
+                warmup_seconds += perf_counter() - started
+                warmed.add(signature)
         return {"compile_seconds": compile_seconds, "warmup_seconds": warmup_seconds}
 
     evaluate.gram = gram
+    evaluate.diagonal = diagonal
     evaluate.value_and_grad = value_and_grad
     evaluate.value = value
     evaluate.warmup = warmup
@@ -430,6 +539,42 @@ def qng_step(theta, evaluation, *, learning_rate, regularization):
     }
 
 
+def qng_diagonal_step(theta, evaluation, *, learning_rate, regularization):
+    """Apply ``delta_i = -eta * gradient_i / (F_ii + lambda)`` in O(P).
+
+    Accepts a vector ``evaluation['qfim_diagonal']``; no matrix or linear
+    solve is used, including for zero diagonal entries.
+    """
+    theta = _theta_array(theta)
+    learning_rate = _nonnegative(learning_rate, "learning_rate", positive=True)
+    regularization = _nonnegative(regularization, "regularization", positive=True)
+    gradient = _array(evaluation["gradient"], "gradient")
+    diagonal = _array(evaluation["qfim_diagonal"], "qfim_diagonal")
+    if gradient.shape != theta.shape or diagonal.shape != theta.shape:
+        raise ValueError("gradient and qfim_diagonal must have shape (P,).")
+    if np.any(diagonal < 0):
+        raise ValueError("qfim_diagonal must be nonnegative.")
+    regularized = diagonal + regularization
+    direction = gradient / regularized
+    theta_next = theta - learning_rate * direction
+    if not np.all(np.isfinite(direction)) or not np.all(np.isfinite(theta_next)):
+        raise FloatingPointError("Regularised QNG update contains non-finite values.")
+    residual_norm = float(np.linalg.norm(regularized * direction - gradient))
+    relative_residual = residual_norm / max(
+        float(np.linalg.norm(gradient)), np.finfo(np.float64).tiny,
+    )
+    if not np.isfinite(relative_residual) or relative_residual > 1e-7:
+        raise FloatingPointError(
+            f"Diagonal QNG solve relative residual {relative_residual:.6g} "
+            "exceeds tolerance 1e-7."
+        )
+    return {
+        "theta_next": theta_next, "direction": direction,
+        "regularized_qfim_diagonal": regularized, "residual_norm": residual_norm,
+        "relative_residual": relative_residual, "refinement_steps": 0,
+    }
+
+
 def run_qng(
     theta0, evaluate, *, steps, learning_rate, regularization, solver="exact",
     metric_refresh=20, metric_rank=None, store_qfim_history=None,
@@ -452,6 +597,12 @@ def run_qng(
     mode; only the current metric cache is retained during optimization.
     This changes storage only, never the optimization updates.
 
+    ``solver='diagonal'`` (alias ``'QNG'``/``'qng'``) recomputes only F_ii
+    at each update and divides the gradient componentwise by F_ii + lambda.
+    In full history mode the existing qfim_history stores diagonal matrices
+    by default for compatibility; set store_qfim_history=False to omit these
+    O(steps*P**2) archives. Compact mode never constructs these matrices.
+
     JAX compilation and first executions are measured before optimization.
     Metric timing includes density tangents and host spectral algebra. Refresh
     gradients reuse those current tangents; other updates use scalar-energy
@@ -462,7 +613,9 @@ def run_qng(
     steps = _integer(steps, "steps", minimum=0)
     learning_rate = _nonnegative(learning_rate, "learning_rate", positive=True)
     regularization = _nonnegative(regularization, "regularization", positive=True)
-    choices = ("exact", "woodbury", "cached_woodbury", "cached_lowrank")
+    if solver in ("QNG", "qng"):
+        solver = "diagonal"
+    choices = ("exact", "woodbury", "cached_woodbury", "cached_lowrank", "diagonal")
     if solver not in choices:
         raise ValueError(f"solver must be one of {choices}.")
     if history_mode not in ("full", "compact"):
@@ -475,17 +628,22 @@ def run_qng(
         if solver != "cached_lowrank":
             raise ValueError("metric_rank is only supported by cached_lowrank.")
     if store_qfim_history is None:
-        store_qfim_history = not compact and solver == "exact"
+        store_qfim_history = not compact and solver in ("exact", "diagonal")
     elif not isinstance(store_qfim_history, (bool, np.bool_)):
         raise ValueError("store_qfim_history must be a boolean or None.")
     if compact and store_qfim_history:
         raise ValueError("store_qfim_history=True requires history_mode='full'.")
-    fast = solver != "exact"
+    diagonal = solver == "diagonal"
+    fast = solver not in ("exact", "diagonal")
+    if diagonal and not all(callable(getattr(evaluate, name, None)) for name in (
+        "diagonal", "value",
+    )):
+        raise ValueError("Diagonal QNG requires an evaluator with diagonal and value methods.")
     if fast and not all(callable(getattr(evaluate, name, None)) for name in (
         "gram", "value_and_grad", "value",
     )):
         raise ValueError("Fast QNG requires an evaluator with gram, value_and_grad and value methods.")
-    refresh = 1 if solver in ("exact", "woodbury") else metric_refresh
+    refresh = 1 if solver in ("exact", "woodbury", "diagonal") else metric_refresh
     theta = _theta_array(theta0).copy()
     count = theta.size
     theta_steps = np.arange(0, steps + 1, sample_every if compact else 1, dtype=np.int64)
@@ -516,15 +674,24 @@ def run_qng(
     cache_bytes_peak = 0
     warmup = {"compile_seconds": 0.0, "warmup_seconds": 0.0}
     if callable(getattr(evaluate, "warmup", None)):
+        warmup_kwargs = {"diagonal": True} if diagonal else {}
         warmup = evaluate.warmup(
             theta, metric=steps > 0,
             gradient=fast and steps > 1 and refresh > 1, value=True,
+            **warmup_kwargs,
         )
     optimization_started = perf_counter()
     for step in range(steps + 1):
         step_started = perf_counter()
         if step == steps and callable(getattr(evaluate, "value", None)):
             evaluation = evaluate.value(theta)
+        elif diagonal:
+            evaluation = evaluate.diagonal(theta)
+            gradient_seconds = float(evaluation.get("gradient_seconds", 0.0))
+            result["gradient_seconds_history"][step] = gradient_seconds
+            result["metric_seconds_history"][step] = (
+                perf_counter() - step_started - gradient_seconds
+            )
         elif fast and step % refresh == 0:
             evaluation = evaluate.gram(theta)
             gradient_seconds = float(evaluation.get("gradient_seconds", 0.0))
@@ -559,7 +726,25 @@ def run_qng(
         gradient = _array(evaluation["gradient"], "gradient")
         if gradient.shape != theta.shape:
             raise ValueError("gradient must have shape (P,).")
-        if fast:
+        if diagonal:
+            qfim_diagonal = _array(evaluation["qfim_diagonal"], "qfim_diagonal")
+            if qfim_diagonal.shape != (count,):
+                raise ValueError("qfim_diagonal must have shape (P,).")
+            update_steps.append(step)
+            solve_spaces.append("diag")
+            retained_ranks.append(count)
+            cache_bytes_peak = max(cache_bytes_peak, 2 * qfim_diagonal.nbytes)
+            if store_qfim_history:
+                # Preserve the archived dense shape only when history was
+                # requested. The optimization itself never needs a matrix.
+                qfim_history.append(np.diag(qfim_diagonal))
+                qfim_steps.append(step)
+            started = perf_counter()
+            update = qng_diagonal_step(
+                theta, evaluation, learning_rate=learning_rate,
+                regularization=regularization,
+            )
+        elif fast:
             if step % refresh == 0:
                 started = perf_counter()
                 factor = factor_qng_gram(
@@ -614,7 +799,9 @@ def run_qng(
         # Do not keep density tangents or the dense regularized solve alive
         # while constructing the next evaluation. Fast caches remain in factor.
         del evaluation, update
-        if not fast:
+        if diagonal:
+            del qfim_diagonal
+        elif not fast:
             del qfim
     optimization_seconds = perf_counter() - optimization_started
     result.update({
@@ -632,7 +819,8 @@ def run_qng(
         "metric_cache_bytes_peak": np.asarray(cache_bytes_peak, dtype=np.int64),
         "memory_estimate_definition": np.asarray(
             "metric_cache_bytes_peak: retained metric factor + Cholesky + singular values "
-            "(exact: QFIM + regularized QFIM); history_bytes: returned history arrays; "
+            "(exact: QFIM + regularized QFIM; diagonal: F_ii + regularized F_ii); "
+            "history_bytes: returned history arrays; "
             "excludes temporary workspaces, Python/JAX/device allocations and process RSS"
         ),
         "compile_seconds": np.asarray(warmup["compile_seconds"], dtype=np.float64),
@@ -645,6 +833,8 @@ def run_qng(
             "other fast gradients use scalar-energy AD; "
             "factorization includes optional SVD; exact dense factorization is included in solve; "
             "elapsed includes state evaluation at each iterate"
+            + ("; diagonal JVP contractions include the shared gradient in metric time"
+               if diagonal else "")
         ),
     })
     result["history_bytes"] = np.asarray(sum(

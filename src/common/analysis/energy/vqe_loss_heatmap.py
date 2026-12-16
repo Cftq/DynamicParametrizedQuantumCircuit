@@ -117,7 +117,7 @@ def _plot_loss_heatmap(statistics, *, key, outpath, stopping):
     ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True, min_n_ticks=2))
     ax.set_yticks(statistics["layers"])
     ax.set_ylim(max(.5, _cell_edges(statistics["layers"])[0]), _cell_edges(statistics["layers"])[-1])
-    ax.set_xlabel(history_xlabel(stopping, "Optimization step $t$"))
+    ax.set_xlabel(history_xlabel(stopping, "Optimization step"))
     ax.set_ylabel("Number of layers $L$")
     style_axes_for_prx(ax, use_minor_ticks=False, grid=False)
     apply_fontsizes(ax)
@@ -140,7 +140,7 @@ def run_saved_loss_heatmap_visualization(*, family, h_param, root=None):
     Uses archived depths, trial counts and step budgets, independently of the
     current training settings. Explicit unitary terminal energies are appended
     at their observed optimizer endpoint; legacy data keep their saved range.
-    No quantum runtime, training, QFIM archive is needed.
+    No quantum runtime, training, QFIM or Hessian archive is needed.
     """
     if family not in {"dpqc_reset", "unitary_pqc"}:
         raise ValueError("family must be 'dpqc_reset' or 'unitary_pqc'.")

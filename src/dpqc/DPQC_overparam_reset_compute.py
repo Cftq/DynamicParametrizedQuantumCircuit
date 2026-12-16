@@ -2,12 +2,9 @@
 # coding: utf-8
 """Launch independent reset-DPQC numerical programs.
 
-The configured default stage is ``qng``: a reduced-state SLD-QNG depth/trial sweep.
-Without --stage or --solver, QNG uses cached_woodbury (metric refresh: 20).
-Use --solver exact
-for the legacy dense solver, or --solver cached_lowrank --metric-rank 64 for SVD.
-Use --stage analysis for only random-point QFIM calculations.
-At each depth and trial ID, VQE starts and random QFIM evaluation
+The default ``analysis`` stage runs only random-point QFIM and Hessian
+calculations. It never runs VQE training and needs no trained parameters.
+At each depth and trial ID, VQE starts and random QFIM/Hessian evaluation
 points share the same persisted layer parameters as Unitary-PQC. Increasing
 depth preserves the existing layer blocks. Set --parameter-seed and optionally
 --parameter-bank-dir identically for both launchers and independent stages.
@@ -26,16 +23,15 @@ Each stage has its own entry point:
 
     python src/dpqc/DPQC_overparam_reset_vqe.py --h-param 0.1
     python src/dpqc/DPQC_overparam_reset_qfim.py --h-param 0.1
-    python src/dpqc/DPQC_overparam_reset_qng.py --h-param 0.1 --layers 1 2 --num-runs 3
+    python src/dpqc/DPQC_overparam_reset_hessian.py --h-param 0.1
 
-For QFIM analysis without training:
+For both analyses without training:
 
-    python src/dpqc/DPQC_overparam_reset_compute.py --stage analysis --h-param 0.1
+    python src/dpqc/DPQC_overparam_reset_compute.py --h-param 0.1
 
-Explicit --stage vqe/qfim commands still work. Use --stage all
-for VQE training followed by QFIM. Omitting --stage
-uses config_overparam.DPQC_RESET_DEFAULT_STAGE. Multi-depth/multi-trial QNG uses the
-shared QNG_* settings unless CLI flags override them. Each selected program
+Legacy explicit --stage vqe/qfim/hessian commands still work. Use --stage all
+only when training followed by both analyses is intended. Unlike the former
+default, omitting --stage now selects analysis, not all. Each selected program
 runs in a fresh process and a failure prevents later stages from running.
 
 For saved-data visualization (no training or analysis recomputation):
@@ -56,13 +52,9 @@ if str(_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(_MODULE_DIR))
 
 import dpqc_reset_model as _model
-from common import config_overparam as cfg
 from common.runtime import dpqc_backend
 from common.runtime import dpqc_wsl
 from common.runtime.dpqc_backend import report_process_failure
-from common.runtime.qng_cli import (
-    add_qng_arguments, finalize_qng_arguments, qng_subprocess_arguments,
-)
 from common.runtime.shared_parameters import add_parameter_arguments
 
 # Preserve the documented circuit-builder API of this former combined file.
@@ -82,10 +74,9 @@ def _parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--h-param", type=_model._finite_float, default=default_h)
     parser.add_argument(
-        "--stage", choices=("analysis", "all", "vqe", "qfim", "qng"),
-        default=cfg.DPQC_RESET_DEFAULT_STAGE,
-        help=("Stage (default: %(default)s); analysis: QFIM only; all: VQE then QFIM; "
-              "qng: reduced-state SLD-QFIM optimization across depths and trials."),
+        "--stage", choices=("analysis", "all", "vqe", "qfim", "hessian"),
+        default="analysis",
+        help="analysis (default): QFIM + Hessian; all: explicitly include VQE training.",
     )
     parser.add_argument(
         "--vqe-batch-size", type=_model._positive_int, default=default_batch,
@@ -96,15 +87,11 @@ def _parse_cli_args(argv=None):
     )
     dpqc_backend.add_device_argument(parser)
     add_parameter_arguments(parser)
-    add_qng_arguments(parser)
-    args = parser.parse_args(argv)
-    if args.stage == "qng":
-        finalize_qng_arguments(parser, args)
-    return args
+    return parser.parse_args(argv)
 
 
 def _launch_stage_subprocess(stage, args) -> int:
-    if stage not in ("vqe", "qfim", "qng"):
+    if stage not in ("vqe", "qfim", "hessian"):
         raise ValueError(f"Unsupported numerical stage: {stage!r}")
     device = dpqc_backend.resolve_stage_device(args.device, stage)
     command = [
@@ -118,8 +105,6 @@ def _launch_stage_subprocess(stage, args) -> int:
             command.extend(("--" + name.replace("_", "-"), str(value)))
     if stage == "vqe":
         command.extend(("--vqe-batch-size", str(args.vqe_batch_size)))
-    elif stage == "qng":
-        command.extend(qng_subprocess_arguments(args))
     environment = os.environ.copy()
     environment["PYTHONFAULTHANDLER"] = "1"
     completed = subprocess.run(command, check=False, env=environment)
@@ -138,9 +123,9 @@ def main(argv=None) -> int:
     if routed_status is not None:
         return routed_status
     if args.stage == "all":
-        stages = ("vqe", "qfim")
+        stages = ("vqe", "qfim", "hessian")
     elif args.stage == "analysis":
-        stages = ("qfim",)
+        stages = ("qfim", "hessian")
     else:
         stages = (args.stage,)
     for stage in stages:

@@ -64,6 +64,7 @@ class EarlyStoppingConfig:
 def make_early_stopping_batch_runner(
     *, energy_fn, wrap_fn, optimizer, num_steps, sample_iterations,
     config, history_includes_endpoint=True, return_stop_info=False,
+    record_auxiliary=False,
 ):
     """Build a parallel optimizer with independent stopping for every trial.
 
@@ -74,8 +75,10 @@ def make_early_stopping_batch_runner(
     consecutive quiet windows and ``min_steps`` updates are required.
 
     Outputs are theta_final, energy_trace, gradient_norm_trace, theta_samples;
-    optionally followed by stop_steps and stopped_early. Trace index t always
-    refers to theta_t. The unitary legacy convention omits index num_steps.
+    optionally followed by stop_steps and stopped_early. If record_auxiliary
+    is enabled, energy_fn returns (energy, scalar) and the scalar trace is
+    appended after all other outputs. Trace index t always refers to theta_t.
+    The unitary legacy convention omits index num_steps.
     With stopping enabled, a host loop dispatches compiled vmap intervals up
     to each check boundary. It reads only stop flags, removes finished trials,
     and carries the remaining optimizer state into the next interval. Changed
@@ -105,7 +108,14 @@ def make_early_stopping_batch_runner(
     slots[sample_iterations.astype(np.int64)] = np.arange(sample_iterations.size)
     slots = jnp.asarray(slots)
     sample_times = jnp.asarray(sample_iterations, dtype=jnp.int32)
-    value_and_grad = jax.value_and_grad(energy_fn)
+    value_and_grad = jax.value_and_grad(energy_fn, has_aux=record_auxiliary)
+
+    def evaluate(theta):
+        value, gradient = value_and_grad(theta)
+        if record_auxiliary:
+            energy, auxiliary = value
+            return energy, gradient, auxiliary
+        return value, gradient, ()
 
     def record_sample(buffer, step, parameters):
         if sample_iterations.size == 0:
@@ -119,7 +129,7 @@ def make_early_stopping_batch_runner(
         # Both numerical pipelines promise float64 optimizer state, including
         # when a caller supplies float32 starting parameters.
         theta = jnp.asarray(theta, dtype=jnp.float64)
-        energy, grad = value_and_grad(theta)
+        energy, grad, auxiliary = evaluate(theta)
         initial_norm = jnp.linalg.norm(grad)
         opt_state = optimizer.init(theta)
         energies = jnp.zeros((num_steps + 1,), dtype=energy.dtype).at[0].set(energy)
@@ -127,23 +137,33 @@ def make_early_stopping_batch_runner(
         samples = jnp.zeros((sample_iterations.size, theta.size), dtype=theta.dtype)
 
         samples = record_sample(samples, 0, theta)
+        auxiliary_trace = ()
+        if record_auxiliary:
+            auxiliary = jnp.asarray(auxiliary)
+            if auxiliary.ndim != 0:
+                raise ValueError("energy_fn must return a scalar auxiliary value")
+            auxiliary_trace = jnp.zeros_like(energies, dtype=auxiliary.dtype).at[0].set(auxiliary)
         initial_finite = jnp.isfinite(energy) & jnp.isfinite(initial_norm)
         return (
             jnp.int32(0), theta, opt_state, energy, grad, energies, norms, samples,
-            energy, jnp.zeros_like(energy), initial_finite, jnp.int32(0), jnp.bool_(False),
+            energy, jnp.zeros_like(energy), initial_finite, jnp.int32(0),
+            auxiliary_trace, jnp.bool_(False),
         )
 
     def step(state):
         (iteration, theta_old, opt_old, _, grad_old, energy_trace, norm_trace,
-         theta_samples, window_energy, gradient_norm_sum, finite, quiet, _) = state
+         theta_samples, window_energy, gradient_norm_sum, finite, quiet,
+         auxiliary_trace, _) = state
         updates, opt_new = optimizer.update(grad_old, opt_old, theta_old)
         theta_new = wrap_fn(theta_old + updates)
-        energy_new, grad_new = value_and_grad(theta_new)
+        energy_new, grad_new, auxiliary_new = evaluate(theta_new)
         norm_new = jnp.linalg.norm(grad_new)
         iteration = iteration + 1
         energy_trace = energy_trace.at[iteration].set(energy_new)
         norm_trace = norm_trace.at[iteration].set(norm_new)
         theta_samples = record_sample(theta_samples, iteration, theta_new)
+        if record_auxiliary:
+            auxiliary_trace = auxiliary_trace.at[iteration].set(auxiliary_new)
 
         stopped = jnp.bool_(False)
         if config.enabled:
@@ -167,7 +187,7 @@ def make_early_stopping_batch_runner(
             stopped = check & (iteration >= config.min_steps) & (quiet >= config.patience)
         return (iteration, theta_new, opt_new, energy_new, grad_new,
                 energy_trace, norm_trace, theta_samples, window_energy,
-                gradient_norm_sum, finite, quiet, stopped)
+                gradient_norm_sum, finite, quiet, auxiliary_trace, stopped)
 
     def advance_one(state, target_iteration):
         return jax.lax.while_loop(
@@ -179,15 +199,16 @@ def make_early_stopping_batch_runner(
         stop_step, theta_final = result[:2]
         # Retain legacy rectangular archives without inventing new evaluations.
         # The stop metadata distinguishes terminal carry-forward values.
-        indices = jnp.minimum(jnp.arange(num_steps + 1), stop_step)
+        trace_length = num_steps + int(history_includes_endpoint)
+        indices = jnp.minimum(jnp.arange(trace_length), stop_step)
         energy_trace = result[5][indices]
         norm_trace = result[6][indices]
         samples = jnp.where((sample_times > stop_step)[:, None], theta_final[None, :], result[7])
-        if not history_includes_endpoint:
-            energy_trace, norm_trace = energy_trace[:-1], norm_trace[:-1]
         output = (theta_final, energy_trace, norm_trace, samples)
         if return_stop_info:
             output += (stop_step, stop_step < num_steps)
+        if record_auxiliary:
+            output += (result[-2][indices],)
         return output
 
     if not config.enabled:

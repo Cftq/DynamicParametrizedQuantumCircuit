@@ -7,7 +7,6 @@ Numerical kernels retained from the former split DPQC stage; the fixed-reset
 """
 
 import argparse
-import gc
 import math
 import os
 import sys
@@ -262,7 +261,7 @@ def save_npz_result(outpath: str, **arrays) -> None:
     outdir = os.path.dirname(outpath)
     if outdir:
         os.makedirs(outdir, exist_ok=True)
-    np.savez_compressed(outpath, **arrays)
+    np.savez(outpath, **arrays)
 
 
 def _layer_arrays_for_npz(data_by_layer: dict, suffix: str) -> dict:
@@ -445,6 +444,7 @@ def run_qfim(
         parameters_per_layer=n_param_per_layer,
     )
     QFIM_SAMPLE_SEED_BASE = parameter_bank.seed
+    theta_by_layer = {}
     RED_JVP_CHUNK = cfg.RED_JVP_CHUNK
     PARTICIPATION_EFFECTIVE_RANK_EPS = cfg.PARTICIPATION_EFFECTIVE_RANK_EPS
 
@@ -854,9 +854,8 @@ def run_qfim(
         unit="layer",
     ):
         n_params = n_param_per_layer * L
-        # The shared parameter bank already persists these samples. Keep only
-        # the current depth on the host and copy one trial to the device.
-        thetas_L = parameter_bank.get(L, NUM_QFIM_SAMPLES)
+        theta_by_layer[L] = parameter_bank.get(L, NUM_QFIM_SAMPLES)
+        thetas_L = jnp.asarray(theta_by_layer[L], dtype=REAL_DTYPE)
         joint_qfim_data_fn = jax.jit(
             make_joint_reduced_qfim_data_fn_for_layer_sequential(
                 n_layer=L,
@@ -887,7 +886,7 @@ def run_qfim(
             leave=False,
         ):
             F4, F5, rho_rank4, rho_rank5 = joint_qfim_data_fn(
-                jnp.asarray(thetas_L[sample_index], dtype=REAL_DTYPE)
+                thetas_L[sample_index]
             )
             for state_index, (F, rho_rank) in enumerate(
                 ((F4, rho_rank4), (F5, rho_rank5))
@@ -980,12 +979,6 @@ def run_qfim(
             values5["active_condition_number"], dtype=NP_REAL_DTYPE
         )
 
-        # Each depth has a different compiled shape. No later stage reuses its
-        # matrices or executable, so release them before moving to the next.
-        del joint_qfim_data_fn, thetas_L, F4, F5, F, state_lists, values4, values5, values
-        jax.clear_caches()
-        gc.collect()
-
 
     qfim_random_points_result_path = os.path.join(
         qfim_results_dir,
@@ -995,6 +988,7 @@ def run_qfim(
     save_npz_result(
         qfim_random_points_result_path,
         **parameter_bank.metadata(NUM_QFIM_SAMPLES),
+        **_layer_arrays_for_npz(theta_by_layer, "theta"),
         h_param=np.asarray(h_param, dtype=NP_REAL_DTYPE),
         num_qfim_samples=np.asarray(NUM_QFIM_SAMPLES, dtype=NP_INT_DTYPE),
         qfim_sample_seed_base=np.asarray(QFIM_SAMPLE_SEED_BASE, dtype=NP_INT_DTYPE),
@@ -1047,6 +1041,7 @@ def run_qfim(
     save_npz_result(
         qfim_random_points_keep01234_result_path,
         **parameter_bank.metadata(NUM_QFIM_SAMPLES),
+        **_layer_arrays_for_npz(theta_by_layer, "theta"),
         h_param=np.asarray(h_param, dtype=NP_REAL_DTYPE),
         num_qfim_samples=np.asarray(NUM_QFIM_SAMPLES, dtype=NP_INT_DTYPE),
         qfim_sample_seed_base=np.asarray(QFIM_SAMPLE_SEED_BASE, dtype=NP_INT_DTYPE),
@@ -1123,6 +1118,7 @@ def run_qfim(
         save_npz_result(
             qfim_effective_rank_random_points_result_path,
             **parameter_bank.metadata(NUM_QFIM_SAMPLES),
+            **_layer_arrays_for_npz(theta_by_layer, "theta"),
             h_param=np.asarray(h_param, dtype=NP_REAL_DTYPE),
             num_qfim_samples=np.asarray(NUM_QFIM_SAMPLES, dtype=NP_INT_DTYPE),
             qfim_sample_seed_base=np.asarray(
@@ -1174,6 +1170,7 @@ def run_qfim(
         save_npz_result(
             qfim_effective_rank_random_points_keep01234_result_path,
             **parameter_bank.metadata(NUM_QFIM_SAMPLES),
+            **_layer_arrays_for_npz(theta_by_layer, "theta"),
             h_param=np.asarray(h_param, dtype=NP_REAL_DTYPE),
             num_qfim_samples=np.asarray(NUM_QFIM_SAMPLES, dtype=NP_INT_DTYPE),
             qfim_sample_seed_base=np.asarray(

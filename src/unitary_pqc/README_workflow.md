@@ -188,7 +188,7 @@ QFIM ランクは `lambda_i >= threshold` の個数です。log-determinant は�
 
 横軸は step 0 から最後の保存 step までの線形スケールです。損失 `E` の平均は線形の色目盛、絶対エネルギー誤差 `abs(E - E0)` の平均は対数の色目盛で表示します。色変換より先に平均するため、対数値の平均や幾何平均ではありません。早期停止した試行は停止時点の値を保持して全試行に含め、保存された最終エネルギーも使用します。
 
-出力は `figs/unitary_pqc/u3_cartan/h_<h>/figures/energy/` の `mean_energy_history_heatmap.png`、`mean_energy_error_history_heatmap.png`、`vqe_loss_heatmap_statistics.npz` です。NPZ に集計した平均値を保存します。`--loss-heatmap-only` は他の `--*-only` と同時指定できず、最適化や QFIM・Hessian の再計算は不要です。
+出力は `figs/unitary_pqc/u3_cartan/h_<h>/figures/energy/heatmap/` の `mean_energy_history_heatmap.png`、`mean_energy_error_history_heatmap.png`、`vqe_loss_heatmap_statistics.npz` です。NPZ に集計した平均値を保存します。`--loss-heatmap-only` は他の `--*-only` と同時指定できず、最適化や QFIM・Hessian の再計算は不要です。
 
 ## エネルギー誤差の閾値に達するまでの step 数
 
@@ -200,7 +200,7 @@ QFIM ランクは `lambda_i >= threshold` の個数です。log-determinant は�
 
 `--convergence-tolerance 1e-3 --convergence-tolerance 1e-5` のように繰り返し指定すると、指定した閾値に置き換わります。
 
-図は `figs/unitary_pqc/u3_cartan/h_<h>/figures/energy/convergence_attainment_cdf_delta_*.pdf`、初回到達 step と累積割合の配列は `numerical_results/energy/vqe_convergence_time_statistics.npz` に保存します。同時に到達 step の中央値と未到達割合の図も保存します。
+図は `figs/unitary_pqc/u3_cartan/h_<h>/figures/energy/convergence/convergence_attainment_cdf_delta_*.pdf`、初回到達 step と累積割合の配列は `numerical_results/energy/vqe_convergence_time_statistics.npz` に保存します。同時に到達 step の中央値と未到達割合の図も保存します。
 
 初期状態を step 0 とし、初回到達後に再び誤差が増えても到達済みとして数えます。未到達の試行も分母に含め、実停止後の補完値は判定に使いません。新形式では保存された最終エネルギーを最終 step に追加し、旧形式は保存済みの最後の step までを集計します。この閾値は可視化用で、最適化の早期停止条件は変更しません。
 
@@ -239,5 +239,8 @@ Python からの `run_unitary_pqc_overparam()` は、CPU の同一プロセス�
 | `numerical_results/qfim/` | QFIM のランダム点・最適化経路解析 |
 | `figures/` | 各解析の図 |
 | `optimized_circuits/` | 最適化済み回路図 |
+
+エネルギーの図は種類別のサブフォルダに保存します。
+一覧は [共通処理の説明](../common/README.md#エネルギー図の保存先) を参照してください。
 
 この回路のアーカイブは `ansatz="unitary_pqc"`、`num_params_per_layer=60` を持ち、`measurement_outcome` は保存しません。旧12パラメータ版の `figs/unitary_pqc/h_<h>/` と、62パラメータ版の `figs/unitary_pqc_measured_1/u3_cartan/h_<h>/` は別のモデルです。それらのパラメータ・解析結果を新しいモデルの結果として直接読み込むことはできません。新しい60パラメータ回路で学習・解析してください。

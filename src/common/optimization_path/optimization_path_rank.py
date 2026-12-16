@@ -17,8 +17,8 @@ DEFAULT_THRESHOLD = 1e-12
 
 
 def _metric_and_threshold(metric, threshold):
-    if metric != "qfim":
-        raise ValueError("metric must be 'qfim'.")
+    if metric not in ("qfim", "hessian"):
+        raise ValueError("metric must be 'qfim' or 'hessian'.")
     value = np.asarray(threshold)
     if (
         value.ndim != 0 or not np.issubdtype(value.dtype, np.number)
@@ -48,11 +48,14 @@ def ranks_from_eigenvalues(
 ):
     """Return integer ranks for a ``(runs, checkpoints, eigenvalues)`` array.
 
-    QFIM counts ``lambda >= threshold``. The positive absolute cutoff is
-    inclusive; no relative cutoff is introduced.
+    QFIM counts ``lambda >= threshold``. Hessian counts
+    ``abs(lambda) >= threshold``, so both curvature signs contribute. The
+    positive absolute cutoff is inclusive; no relative cutoff is introduced.
     """
     metric, threshold = _metric_and_threshold(metric, threshold)
     values = _finite_real_array(eigenvalues, name="eigenvalues", ndim=3)
+    if metric == "hessian":
+        values = np.abs(values)
     return np.count_nonzero(values >= threshold, axis=-1).astype(np.int64)
 
 
@@ -178,7 +181,8 @@ def write_rank_outputs(
         "h_param": np.asarray(float(h_array)),
         "threshold": np.asarray(threshold),
         "rank_criterion": np.asarray(
-            "eigenvalue >= threshold (inclusive)"
+            "eigenvalue >= threshold (inclusive)" if metric == "qfim"
+            else "abs(eigenvalue) >= threshold (inclusive)"
         ),
         "checkpoint_semantics": np.asarray(
             "nominal sample_iters grid; checkpoints after stopping repeat the terminal state"
@@ -223,7 +227,7 @@ def write_rank_outputs(
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "_keep0123"
+    suffix = "_keep0123" if metric == "qfim" else ""
     checkpoint_stem = f"{metric}_rank_optimization_path_by_layer{suffix}"
     pooled_stem = f"{metric}_rank_mean_sem_min_max_optimization_path_by_layer{suffix}"
     paths = {
@@ -238,8 +242,8 @@ def write_rank_outputs(
             displayed_summary=np.asarray(kind),
         )
     layers = result["layers"]
-    metric_label = "QFIM"
-    symbol = r"\lambda_i"
+    metric_label = "QFIM" if metric == "qfim" else "Hessian"
+    symbol = r"\lambda_i" if metric == "qfim" else r"|\lambda_i|"
     ylabel = rf"{metric_label} rank (${symbol}\geq {_threshold_tex(threshold)}$)"
 
     def style_axis(ax):
