@@ -1,7 +1,8 @@
-"""Best recorded VQE energy beeswarms and success curves, without retraining.
+"""Saved VQE energy-error distributions, beeswarms and success curves, without retraining.
 
 Run from any directory: python <repo>/src/common/analysis/energy/best_energy.py
-By default both Cartan U3 families and h=0.1,0.5,0.9 are processed.
+Use --density-only for final/best error densities for both Cartan U3 families.
+The original beeswarm/success modes default to Reset DPQC; h defaults to 0.1,0.5,0.9.
 The minimum includes initialization and every saved energy evaluation. It is
 taken over time within each trial, before computing the absolute error.
 Use --success-only to add success figures without rewriting any beeswarms.
@@ -67,6 +68,83 @@ def _validated_layers(layers):
             or np.any(array <= 0) or np.unique(array).size != array.size):
         raise ValueError("Layers must be distinct positive integers.")
     return array.astype(np.int64, copy=False)
+
+
+def energy_error_densities(errors_by_layer, *, bins=50):
+    """Histogram and reflected KDE per unit absolute error, one distribution per layer."""
+    from scipy.stats import norm
+
+    if not isinstance(bins, (int, np.integer)) or bins < 1:
+        raise ValueError("bins must be a positive integer.")
+    samples = {}
+    for layer in sorted(_validated_layers(list(errors_by_layer))):
+        values = np.asarray(errors_by_layer[layer])
+        if (values.ndim != 1 or not values.size or values.dtype.kind not in "iuf"
+                or not np.isfinite(values).all() or np.any(values < 0)):
+            raise ValueError(f"L{layer}: expected a nonempty vector of finite nonnegative trial errors.")
+        samples[layer] = values.astype(np.float64, copy=False)
+
+    pooled = np.concatenate(list(samples.values()))
+    positive = pooled[pooled > 0]
+    scale = float(positive.min()) if positive.size else DISPLAY_FLOOR
+    maximum = max(float(pooled.max()), scale)
+    log_ten = np.log(10.0)
+    coordinates = {layer: np.log1p(values / scale) / log_ten for layer, values in samples.items()}
+    widths = {layer: max(0.1, values.std(ddof=1) * values.size ** (-0.2)) if values.size > 1 else 0.1
+              for layer, values in coordinates.items()}
+    edges = scale * np.expm1(np.linspace(0, np.log1p(maximum / scale), bins + 1))
+    edges[-1] = maximum
+    upper = max(values.max() + 8 * widths[layer] for layer, values in coordinates.items())
+    grid = np.linspace(0, upper, max(1025, 1 + int(np.ceil(256 * upper))))
+    error_grid = scale * np.expm1(grid * log_ten)
+    curves = {}
+    for layer, values in samples.items():
+        histogram = np.histogram(values, bins=edges)[0] / (values.size * np.diff(edges))
+        centers = coordinates[layer]
+        width = widths[layer]
+        density = (norm.pdf(grid[:, None], centers, width) + norm.pdf(grid[:, None], -centers, width)).mean(axis=1)
+        curves[layer] = (histogram, density / ((scale + error_grid) * log_ten))
+    return edges, error_grid, scale, curves
+
+
+def write_energy_error_density_figures(stats_by_layer, output_dir):
+    """Overlay layers using the unfloored trial errors underlying the beeswarms."""
+    from matplotlib import colormaps
+    from common.plot import new_fig_ax, save_fig
+
+    paths = []
+    for kind, xlabel in (
+        ("final", r"Final absolute energy error $|E_{\mathrm{last}}-E_0|$"),
+        ("best", r"Best recorded absolute energy error $|\min_t E(t)-E_0|$"),
+    ):
+        errors = {layer: trial[f"{kind}_abs_error"] for layer, trial in stats_by_layer.items()}
+        edges, grid, scale, curves = energy_error_densities(errors)
+        colors = colormaps["viridis"](np.linspace(0.06, 0.90, len(curves)))
+        occupied = np.concatenate([hist[hist > 0] for hist, _ in curves.values()])
+        top = max(occupied.max(), max(kde.max() for _, kde in curves.values()))
+        for method in ("histogram", "kde"):
+            fig, ax = new_fig_ax(width="double", outside_legend=True)
+            fig.set_figheight(max(fig.get_figheight(), 0.24 * len(curves) + 1.0))
+            for (layer, (hist, kde)), color in zip(curves.items(), colors):
+                if method == "histogram":
+                    ax.stairs(np.where(hist > 0, hist, np.nan), edges, baseline=None,
+                              color=color, label=str(layer))
+                else:
+                    ax.plot(grid, np.ma.masked_less_equal(kde, 0), color=color, label=str(layer))
+            ax.set_yscale("log")
+            ax.set(xlabel=xlabel, ylabel="Probability density (per unit energy error)",
+                   xlim=(0, edges[-1] * 1.1), ylim=(occupied.min() / 10, top * 2))
+            if edges[-1] > 10 * scale:
+                ax.set_xscale("symlog", linthresh=scale)
+                ax.xaxis.get_major_locator().set_params(numticks=7)
+                ticks = ax.get_xticks()
+                ax.set_xticks(np.r_[0.0, ticks[(ticks >= scale) & (ticks <= ax.get_xlim()[1])]])
+            ax.yaxis.get_major_locator().set_params(numticks=7)
+            ax.legend(title=r"Layers $L$", loc="upper left", bbox_to_anchor=(1.02, 1))
+            path = Path(output_dir) / f"{kind}_energy_error_{method}_by_layer.pdf"
+            save_fig(fig, ax, str(path), outside_legend=True)
+            paths.append(path)
+    return paths
 
 
 def best_energy_success_statistics(
@@ -287,12 +365,25 @@ def write_best_energy_outputs(
         energy_traces_by_layer, layer_array, ground_energy, output_dir,
         source_archive=source_archive, family=family, h_param=h_param,
     )
+    write_energy_error_density_figures(stats, output_dir)
     return stats
 
 
-def render_saved_archive(repo_root, family, h_param, *, success_only=False):
+def render_saved_archive(repo_root, family, h_param, *, success_only=False, density_only=False):
     """Validate model identity and plot one saved Cartan U3 VQE archive."""
+    if family not in ("dpqc_reset", "unitary_pqc"):
+        raise ValueError(f"Unsupported family: {family}")
     base = Path(repo_root) / "figs" / family / "u3_cartan" / f"h_{h_param:g}"
+    output_dir = base / "figures" / "energy"
+    statistics_path = output_dir / STATISTICS_NAME
+    if density_only and statistics_path.is_file():
+        with np.load(statistics_path, allow_pickle=False) as data:
+            if (("h_param" in data and float(data["h_param"]) != h_param)
+                    or ("family" in data and data["family"].item() != family)):
+                raise ValueError(f"{statistics_path}: energy statistics do not match {family}, h={h_param:g}.")
+            stats = {int(layer): {key: data[f"L{layer}_{key}"] for key in ("final_abs_error", "best_abs_error")}
+                     for layer in _validated_layers(data["layers"])}
+        return write_energy_error_density_figures(stats, output_dir)
     if family == "dpqc_reset":
         dpqc_dir = Path(__file__).resolve().parents[3] / "dpqc"
         if str(dpqc_dir) not in sys.path:
@@ -300,10 +391,8 @@ def render_saved_archive(repo_root, family, h_param, *, success_only=False):
         from dpqc_reset_model import _validate_model_metadata
         _validate_model_metadata(base, h_param, require_vqe_archive=True)
         filename, layer_key = "vqe_optimization_histories.npz", "vqe_layers"
-    elif family == "unitary_pqc":
-        filename, layer_key = "vqe_optimization_results.npz", "layers"
     else:
-        raise ValueError(f"Unsupported family: {family}")
+        filename, layer_key = "vqe_optimization_results.npz", "layers"
     source = base / "numerical_results" / "energy" / filename
     with np.load(source, allow_pickle=False) as data:
         if not np.isclose(float(data["h_param"]), h_param, rtol=0, atol=1e-15):
@@ -320,7 +409,10 @@ def render_saved_archive(repo_root, family, h_param, *, success_only=False):
         for layer, values in traces.items():
             if values.shape != (n_runs, saved_steps):
                 raise ValueError(f"L{layer}: history shape disagrees with archive metadata.")
-        output_dir = base / "figures" / "energy"
+        if density_only:
+            ground_energy = float(data["smallest_eigval"])
+            stats = {layer: best_energy_statistics(values, ground_energy) for layer, values in traces.items()}
+            return write_energy_error_density_figures(stats, output_dir)
         writer = write_best_energy_success_outputs if success_only else write_best_energy_outputs
         writer(traces, layers, float(data["smallest_eigval"]), output_dir,
                source_archive=source, family=family, h_param=h_param)
@@ -329,18 +421,26 @@ def render_saved_archive(repo_root, family, h_param, *, success_only=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--family", choices=("dpqc_reset",), default="dpqc_reset")
+    parser.add_argument("--family", choices=("dpqc_reset", "unitary_pqc"))
     parser.add_argument("--h-param", type=float, nargs="+", default=[0.1, 0.5, 0.9])
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[4])
-    parser.add_argument("--success-only", action="store_true",
-                        help="Create only best-recorded-energy success PDF/NPZ files.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--success-only", action="store_true",
+                      help="Create only best-recorded-energy success PDF/NPZ files.")
+    mode.add_argument("--density-only", action="store_true",
+                      help="Plot only the final/best energy-error densities by layer (default: both families).")
     args = parser.parse_args(argv)
     if not all(np.isfinite(h) for h in args.h_param):
         parser.error("--h-param must contain finite values")
-    families = (args.family,)
+    families = (args.family,) if args.family else (("dpqc_reset", "unitary_pqc") if args.density_only else ("dpqc_reset",))
     for family in families:
         for h in args.h_param:
-            print(render_saved_archive(args.repo_root, family, h, success_only=args.success_only))
+            result = render_saved_archive(args.repo_root, family, h, success_only=args.success_only,
+                                          density_only=args.density_only)
+            if args.density_only:
+                print(*result, sep="\n")
+            else:
+                print(result)
 
 
 if __name__ == "__main__":

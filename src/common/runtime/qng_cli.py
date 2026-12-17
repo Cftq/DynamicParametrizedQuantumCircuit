@@ -9,8 +9,13 @@ from pathlib import Path
 from common import config_overparam as cfg
 from common.runtime.qng_selection import resolve_qng_selection
 
-QNG_SOLVERS = ("exact", "woodbury", "cached_woodbury", "cached_lowrank")
+QNG_SOLVERS = ("exact", "woodbury", "cached_woodbury", "cached_lowrank", "diagonal")
 QNG_HISTORY_MODES = ("compact", "full")
+
+
+def normalize_qng_solver(value: str) -> str:
+    """Use one solver name in archives, including the public QNG alias."""
+    return "diagonal" if value in ("QNG", "qng") else value
 
 
 def _optional_rank(value: str):
@@ -61,12 +66,13 @@ def add_qng_arguments(parser) -> None:
         help="Fixed diagonal shift lambda > 0 in F + lambda I (default: %(default)s).",
     )
     group.add_argument(
-        "--solver", choices=QNG_SOLVERS, default=cfg.QNG_SOLVER,
-        help="SLD-QNG solver (default: %(default)s).",
+        "--solver", type=normalize_qng_solver, choices=QNG_SOLVERS, default=cfg.QNG_SOLVER,
+        help=("SLD-QNG solver; diagonal (aliases: QNG, qng) directly computes "
+              "F_ii and uses gradient_i/(F_ii + lambda) (default: %(default)s)."),
     )
     group.add_argument(
         "--metric-refresh", type=_positive_int, default=str(cfg.QNG_METRIC_REFRESH),
-        help="Metric update interval for cached solvers; exact/woodbury always use 1 (default: %(default)s).",
+        help="Metric update interval for cached solvers; exact/woodbury/diagonal always use 1 (default: %(default)s).",
     )
     group.add_argument(
         "--metric-rank", type=_optional_rank,
@@ -85,7 +91,9 @@ def add_qng_arguments(parser) -> None:
     group.add_argument(
         "--store-qfim-history", action=argparse.BooleanOptionalAction,
         default=cfg.QNG_STORE_QFIM_HISTORY,
-        help="Requires --history-mode full. Save dense F for every update; full-mode default: exact only, Gram snapshots otherwise.",
+        help=("Requires --history-mode full. Save dense F for every update; "
+              "full-mode default: exact/diagonal dense histories, Gram snapshots otherwise. "
+              "Use compact mode to avoid parameter-square histories."),
     )
     group.add_argument(
         "--tau-rho", type=_nonnegative_float, default=str(cfg.QNG_TAU_RHO),
@@ -124,6 +132,7 @@ def add_qng_arguments(parser) -> None:
 def finalize_qng_arguments(parser, args):
     """Validate QNG selections before routing or initializing a backend."""
     try:
+        args.solver = normalize_qng_solver(args.solver)
         if args.solver not in QNG_SOLVERS:
             raise ValueError(f"solver must be one of {QNG_SOLVERS}.")
         if args.metric_rank is not None and args.solver != "cached_lowrank":

@@ -15,10 +15,13 @@ python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage all --parameter-
 各 `*_vqe.py`、`*_qfim.py` を別々に実行しても、同じシードなら
 同じ点を読み込みます。`--seed-base` は `--parameter-seed` の別名です。
 省略時は `config_overparam.py` の `PARAMETER_SEED`（初期設定は `0`）を使います。
+`0` も固定シードです。論文の初期値とランダム点を再現するには、
+`implement.ipynb` と同じく両回路・全磁場で `--parameter-seed 42` を指定します。
 従来の `VQE_SEED_BASE`、`QFIM_SAMPLE_SEED_BASE`、
 `UNITARY_PQC_QFIM_SAMPLE_SEED_BASE` は、両回路の初期点には使いません。
 
-計算処理の選択は従来どおりです。`--stage` を省略すると解析のみを実行します。
+`*_compute.py` で `--stage` を省略すると解析のみを実行します。
+論文の Adam による最適化のみを実行するときは `--stage vqe` を指定します。
 
 ## 生成と保存
 
@@ -51,8 +54,10 @@ python src/unitary_pqc/unitary_pqc_overparam_compute.py --stage all --parameter-
 
 各結果アーカイブにも `trial_ids`、`parameter_seed`、`parameter_generation_rule`、
 `parameter_bank_id`、`parameter_bank_dir` などの出自情報を保存します。
-VQE には `L<L>_theta_initial` を保存します。ランダム点解析はパラメータの重複保存を省き、
-上記メタデータと共有バンクから評価点を再取得します。
+VQE には `L<L>_theta_initial`、ランダム点の QFIM には `L<L>_theta` を保存します。
+`plot_random_point_gradients.py` は QFIM に保存された角度をそのまま使います。
+勾配分布と勾配射影の NPZ を新たに作成するときは、元の QFIM に記録された
+シード、生成規則、バンク ID も引き継ぎます。記録がない項目は省略します。
 旧方式で作成済みの結果は自動変換しません。新しい対応関係で比較する結果は、
 同じシードで VQE・QFIM を再計算してください。
 

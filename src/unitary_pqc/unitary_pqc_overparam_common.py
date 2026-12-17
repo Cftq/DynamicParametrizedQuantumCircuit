@@ -103,6 +103,8 @@ from common.numerics.hamiltonian import (
 from common.numerics.qfim import (
     effective_rank_from_eigvals,
     hermitian as _hermitian,
+    hermitian_eigvals_desc,
+    make_hilbert_schmidt_metric_fn,
     make_mixed_state_qfim_fn,
     make_pure_state_qfim_fn,
     mask_psd_eigvals_for_rank,
@@ -217,10 +219,14 @@ save_dir = _unitary_pqc_save_dir(h_param)
 figures_dir = os.path.join(save_dir, "figures")
 energy_fig_dir = os.path.join(figures_dir, "energy")
 qfim_fig_dir = os.path.join(figures_dir, "qfim")
+hs_fig_dir = os.path.join(figures_dir, "hs")
+hessian_fig_dir = os.path.join(figures_dir, "hessian")
 circuit_dir = os.path.join(save_dir, "optimized_circuits")
 numerical_results_dir = os.path.join(save_dir, "numerical_results")
 energy_results_dir = os.path.join(numerical_results_dir, "energy")
 qfim_results_dir = os.path.join(numerical_results_dir, "qfim")
+hs_results_dir = os.path.join(numerical_results_dir, "hs")
+hessian_results_dir = os.path.join(numerical_results_dir, "hessian")
 
 sample_every = cfg.SAMPLE_EVERY
 sample_iters = np.asarray([], dtype=NP_INT_DTYPE)
@@ -228,6 +234,13 @@ sample_iter_set = set()
 
 KEEP_WIRES = KEEP_WIRES_4
 QFIM_EFFECTIVE_RANK_THRESHOLD = cfg.QFIM_EFFECTIVE_RANK_THRESHOLD
+HESSIAN_RANDOM_SCHEMA_VERSION = 1
+HESSIAN_RANK_DEFINITION = (
+    "count(abs(eigenvalue) >= hessian_rank_threshold)"
+)
+HESSIAN_CONDITION_NUMBER_DEFINITION = (
+    "max(abs(active eigenvalue)) / min(abs(active eigenvalue)); NaN if rank == 0"
+)
 EIG_SUM_EPS = cfg.EIG_SUM_EPS
 QFIM_EIG_PLOT_EPS = cfg.QFIM_EIG_PLOT_EPS
 NUM_QFIM_SAMPLES = cfg.NUM_QFIM_SAMPLES
@@ -255,6 +268,7 @@ theta_initial_by_layer = {}
 best_theta_by_layer = {}
 final_theta_wrapped_rmsdist_by_layer = {}
 energy_traces_by_layer = {}
+purity_traces_by_layer = {}
 grad_norm_traces_by_layer = {}
 theta_sample_traces_by_layer = {}
 
@@ -268,6 +282,14 @@ qfim_thresh_reduced_by_layer = {}
 qfim_eigs_history_by_layer = {}
 qfim_random_result_paths_by_keep = {}
 qfim_optimization_path_result_paths_by_keep = {}
+hs_rank_reduced_by_layer = {}
+hs_eigs_reduced_by_layer = {}
+hs_thresh_reduced_by_layer = {}
+hs_eigs_history_by_layer = {}
+hessian_random_thetas_by_layer = {}
+hessian_by_layer = {}
+hessian_rank_by_layer = {}
+hessian_condition_by_layer = {}
 # Path attributes are retained for the separate visualizer's import API. This
 # compute module does not create these directories or write QFIM eigenspectrum
 # figures to them.
@@ -276,6 +298,10 @@ qfim_eigs_pure_dir = os.path.join(qfim_eigs_dir, "pure_full")
 qfim_eigs_reduced_0123_dir = os.path.join(qfim_eigs_dir, "reduced_keep_0123")
 qfim_rank_dir = os.path.join(qfim_fig_dir, "rank")
 qfim_rank_random_dir = os.path.join(qfim_rank_dir, "random_points")
+hs_eigs_dir = os.path.join(hs_fig_dir, "eigs")
+hs_eigs_reduced_0123_dir = os.path.join(hs_eigs_dir, "reduced_keep_0123")
+hs_rank_dir = os.path.join(hs_fig_dir, "rank")
+hs_rank_random_dir = os.path.join(hs_rank_dir, "random_points")
 _figsize_from_width = plot_style._figsize_from_width
 new_prx_figure = plot_style.new_prx_figure
 set_prx_title = plot_style.set_prx_title
@@ -289,12 +315,20 @@ def _ensure_unitary_result_dirs() -> None:
     os.makedirs(figures_dir, exist_ok=True)
     os.makedirs(energy_fig_dir, exist_ok=True)
     os.makedirs(qfim_fig_dir, exist_ok=True)
+    os.makedirs(hs_fig_dir, exist_ok=True)
+    os.makedirs(hessian_fig_dir, exist_ok=True)
     os.makedirs(qfim_rank_dir, exist_ok=True)
     os.makedirs(qfim_rank_random_dir, exist_ok=True)
+    os.makedirs(hs_eigs_dir, exist_ok=True)
+    os.makedirs(hs_eigs_reduced_0123_dir, exist_ok=True)
+    os.makedirs(hs_rank_dir, exist_ok=True)
+    os.makedirs(hs_rank_random_dir, exist_ok=True)
     os.makedirs(circuit_dir, exist_ok=True)
     os.makedirs(numerical_results_dir, exist_ok=True)
     os.makedirs(energy_results_dir, exist_ok=True)
     os.makedirs(qfim_results_dir, exist_ok=True)
+    os.makedirs(hs_results_dir, exist_ok=True)
+    os.makedirs(hessian_results_dir, exist_ok=True)
 
 
 def save_npz_result(outpath: str, **arrays) -> None:
@@ -306,7 +340,7 @@ def save_npz_result(outpath: str, **arrays) -> None:
     outdir = os.path.dirname(outpath)
     if outdir:
         os.makedirs(outdir, exist_ok=True)
-    np.savez_compressed(outpath, **arrays)
+    np.savez(outpath, **arrays)
 
 
 def get_parameter_bank() -> ParameterBank:
@@ -468,7 +502,7 @@ def _validated_qfim_eigenvalue_history_layers(
 def save_qfim_random_point_results_by_keep(
     *,
     layers,
-    theta_by_layer: Optional[dict] = None,
+    theta_by_layer: dict,
     rank_keep0123_by_layer: dict,
     eigs_keep0123_by_layer: dict,
     threshold_keep0123_by_layer: dict,
@@ -477,11 +511,7 @@ def save_qfim_random_point_results_by_keep(
     threshold_keep01234_by_layer: dict,
     analysis_batch_size: Optional[int] = None,
 ) -> dict[str, str]:
-    """Save spectra and plot summaries; parameter-bank metadata identifies samples.
-
-    ``theta_by_layer`` remains an optional validation input for older callers.
-    Parameters already live in the shared bank and are not duplicated here.
-    """
+    """Save canonical DPQC-style random-point archives for both kept states."""
     specifications = (
         (
             QFIM_KEEP0123_KEY,
@@ -592,6 +622,10 @@ def save_qfim_random_point_results_by_keep(
             )
             arrays.update(
                 {
+                    f"L{L}_theta": np.asarray(
+                        theta_by_layer[L],
+                        dtype=NP_REAL_DTYPE,
+                    ),
                     f"L{L}_rank": np.asarray(ranks, dtype=rank_dtype),
                     f"L{L}_threshold_rank": np.asarray(
                         ranks,
@@ -1121,13 +1155,18 @@ def energy_from_statevector(
     return _energy_from_statevector_jit(statevector, hamiltonian_matrix)
 
 
-def make_energy_fn_for_layer(num_layers: int):
-    def energy_fn(theta: jnp.ndarray) -> jnp.ndarray:
+def make_energy_fn_for_layer(num_layers: int, *, hamiltonian_matrix=None, record_purity=False):
+    """Optionally return four-qubit purity from the same state used for energy."""
+    def energy_fn(theta: jnp.ndarray):
         statevector = statevector_sequential_unitary_pqc(
             theta,
             num_layers=num_layers,
         )
-        return energy_from_statevector(statevector, H_matrix)
+        energy = energy_from_statevector(statevector, hamiltonian_matrix)
+        if record_purity:
+            rho_system = reduced_density_matrix_from_statevector(statevector)
+            return energy, jnp.vdot(rho_system, rho_system).real
+        return energy
 
     return energy_fn
 
@@ -1394,10 +1433,13 @@ def configure_unitary_pqc_overparam(
     global num_params_per_layer
     global LAYER_PAIRS, H_terms, PAULI, H_matrix, eigvals_np, smallest_eigval
     global X2, _PSI_FULL_INIT
-    global save_dir, figures_dir, energy_fig_dir, qfim_fig_dir
+    global save_dir, figures_dir, energy_fig_dir, qfim_fig_dir, hs_fig_dir, hessian_fig_dir
     global circuit_dir, numerical_results_dir, energy_results_dir, qfim_results_dir
+    global hs_results_dir, hessian_results_dir
     global qfim_eigs_dir, qfim_eigs_pure_dir, qfim_eigs_reduced_0123_dir
     global qfim_rank_dir, qfim_rank_random_dir
+    global hs_eigs_dir, hs_eigs_reduced_0123_dir
+    global hs_rank_dir, hs_rank_random_dir
     global _parameter_seed, _parameter_bank_dir, _parameter_bank, QFIM_SAMPLE_SEED_BASE
     _parameter_seed = resolve_parameter_seed(parameter_seed)
     _parameter_bank_dir = parameter_bank_dir
@@ -1512,15 +1554,23 @@ def configure_unitary_pqc_overparam(
     figures_dir = os.path.join(save_dir, "figures")
     energy_fig_dir = os.path.join(figures_dir, "energy")
     qfim_fig_dir = os.path.join(figures_dir, "qfim")
+    hs_fig_dir = os.path.join(figures_dir, "hs")
+    hessian_fig_dir = os.path.join(figures_dir, "hessian")
     circuit_dir = os.path.join(save_dir, "optimized_circuits")
     numerical_results_dir = os.path.join(save_dir, "numerical_results")
     energy_results_dir = os.path.join(numerical_results_dir, "energy")
     qfim_results_dir = os.path.join(numerical_results_dir, "qfim")
+    hs_results_dir = os.path.join(numerical_results_dir, "hs")
+    hessian_results_dir = os.path.join(numerical_results_dir, "hessian")
     qfim_eigs_dir = os.path.join(qfim_fig_dir, "eigs")
     qfim_eigs_pure_dir = os.path.join(qfim_eigs_dir, "pure_full")
     qfim_eigs_reduced_0123_dir = os.path.join(qfim_eigs_dir, "reduced_keep_0123")
     qfim_rank_dir = os.path.join(qfim_fig_dir, "rank")
     qfim_rank_random_dir = os.path.join(qfim_rank_dir, "random_points")
+    hs_eigs_dir = os.path.join(hs_fig_dir, "eigs")
+    hs_eigs_reduced_0123_dir = os.path.join(hs_eigs_dir, "reduced_keep_0123")
+    hs_rank_dir = os.path.join(hs_fig_dir, "rank")
+    hs_rank_random_dir = os.path.join(hs_rank_dir, "random_points")
     _ensure_unitary_result_dirs()
 
     # Block structure constants
@@ -1672,6 +1722,12 @@ def save_unitary_vqe_results() -> str:
             f"L{int(L)}_energy_traces": np.asarray(
                 energy_traces_by_layer[int(L)],
                 dtype=NP_REAL_DTYPE,
+            )
+            for L in layer_list
+        },
+        **{
+            f"L{int(L)}_purity_traces": np.asarray(
+                purity_traces_by_layer[int(L)], dtype=NP_REAL_DTYPE,
             )
             for L in layer_list
         },
@@ -2320,10 +2376,14 @@ def collect_unitary_pqc_result() -> dict:
         "figures_dir": figures_dir,
         "energy_fig_dir": energy_fig_dir,
         "qfim_fig_dir": qfim_fig_dir,
+        "hs_fig_dir": hs_fig_dir,
+        "hessian_fig_dir": hessian_fig_dir,
         "circuit_dir": circuit_dir,
         "numerical_results_dir": numerical_results_dir,
         "energy_results_dir": energy_results_dir,
         "qfim_results_dir": qfim_results_dir,
+        "hs_results_dir": hs_results_dir,
+        "hessian_results_dir": hessian_results_dir,
         "qfim_keep_keys": (QFIM_KEEP0123_KEY, QFIM_KEEP01234_KEY),
         "qfim_random_result_paths_by_keep": qfim_random_result_paths_by_keep,
         "qfim_optimization_path_result_paths_by_keep": (

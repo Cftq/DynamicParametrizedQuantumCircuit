@@ -536,24 +536,37 @@ def _vqe_sample_slot_by_iteration(
     return slot_by_iteration
 
 
-def make_vqe_energy_function(current_layer: int, *, state_representation=None):
-    """Select an exact density representation for the VQE scalar energy."""
+def make_vqe_energy_function(
+    current_layer: int, *, state_representation=None, hamiltonian_matrix=None,
+    record_purity=False,
+):
+    """Evaluate energy and, when requested, final reduced-system purity."""
     representation = (
         VQE_STATE_REPRESENTATION
         if state_representation is None else state_representation
     )
     if representation == "full5":
         def energy_fn(theta):
-            return energy_from_rho_keep(
-                rho_keep_sequential_dpqc(theta, n_layer=current_layer)
-            )
+            rho = rho_keep_sequential_dpqc(theta, n_layer=current_layer)
+            if hamiltonian_matrix is None:
+                energy = energy_from_rho_keep(rho)
+            else:
+                energy = jnp.real(jnp.einsum("ij,ji->", rho, hamiltonian_matrix))
+            if record_purity:
+                rho_system = rho4_from_rho5(rho)
+                return energy, jnp.real(jnp.einsum("ij,ji->", rho_system, rho_system))
+            return energy
     elif representation == "reduced4":
         # H acts only on wires 0..3, so H5 = H4 tensor I_center.
-        h_system = H_matrix.reshape((16, 2, 16, 2))[:, 0, :, 0]
+        matrix = H_matrix if hamiltonian_matrix is None else hamiltonian_matrix
+        h_system = matrix.reshape((16, 2, 16, 2))[:, 0, :, 0]
 
         def energy_fn(theta):
             rho = rho_system_sequential_dpqc(theta, n_layer=current_layer)
-            return jnp.real(jnp.einsum("ij,ji->", h_system, rho))
+            energy = jnp.real(jnp.einsum("ij,ji->", h_system, rho))
+            if record_purity:
+                return energy, jnp.real(jnp.einsum("ij,ji->", rho, rho))
+            return energy
     else:
         raise ValueError("state_representation must be full5 or reduced4.")
     return energy_fn
@@ -568,8 +581,9 @@ def make_vqe_batch_runner(
     state_representation=None,
     early_stopping=None,
     return_stop_info=False,
+    record_purity=False,
 ):
-    """Build parallel active-trial execution with independent stopping."""
+    """Build parallel execution, optionally appending a purity trace."""
     current_layer = int(current_layer)
     num_steps = int(num_steps)
     _vqe_sample_slot_by_iteration(
@@ -578,6 +592,7 @@ def make_vqe_batch_runner(
     )
     energy_fn = make_vqe_energy_function(
         current_layer, state_representation=state_representation,
+        record_purity=record_purity,
     )
     return make_early_stopping_batch_runner(
         energy_fn=energy_fn,
@@ -593,6 +608,7 @@ def make_vqe_batch_runner(
         ),
         history_includes_endpoint=True,
         return_stop_info=return_stop_info,
+        record_auxiliary=record_purity,
     )
 
 
@@ -649,6 +665,7 @@ def _run_vqe_optimization(*, parameter_seed=None, parameter_bank_dir=None):
     ancilla_p1_stats_by_layer = {}
     final_theta_periodic_only_rmsdist_by_layer = {}
     energy_traces_by_layer = {}
+    purity_traces_by_layer = {}
     grad_norm_traces_by_layer = {}
     theta_sample_traces_by_layer = {}
     stop_steps_by_layer = {}
@@ -674,14 +691,15 @@ def _run_vqe_optimization(*, parameter_seed=None, parameter_bank_dir=None):
             optimizer=optimizer,
             early_stopping=early_stopping,
             return_stop_info=True,
+            record_purity=True,
         )
 
         initial_theta = parameter_bank.get(current_layer, num_runs)
         theta_initial_by_layer[current_layer] = initial_theta.copy()
         theta_initial_runs = jnp.asarray(initial_theta, dtype=REAL_DTYPE)
 
-        output_parts = tuple([] for _ in range(6))
-        output_dtypes = (NP_REAL_DTYPE,) * 4 + (NP_INT_DTYPE, np.bool_)
+        output_dtypes = (NP_REAL_DTYPE,) * 4 + (NP_INT_DTYPE, np.bool_, NP_REAL_DTYPE)
+        output_parts = tuple([] for _ in output_dtypes)
         batch_starts = range(0, num_runs, VQE_BATCH_SIZE)
 
         for batch_start in tqdm(
@@ -717,6 +735,7 @@ def _run_vqe_optimization(*, parameter_seed=None, parameter_bank_dir=None):
             theta_sample_data,
             stop_steps_data,
             stopped_early_data,
+            purity_data,
         ) = (
             np.concatenate(parts, axis=0)
             for parts in output_parts
@@ -729,6 +748,7 @@ def _run_vqe_optimization(*, parameter_seed=None, parameter_bank_dir=None):
             (num_runs, sample_iters.size, n_total_params),
             (num_runs,),
             (num_runs,),
+            (num_runs, steps + 1),
         )
         actual_shapes = tuple(
             array.shape
@@ -739,6 +759,7 @@ def _run_vqe_optimization(*, parameter_seed=None, parameter_bank_dir=None):
                 theta_sample_data,
                 stop_steps_data,
                 stopped_early_data,
+                purity_data,
             )
         )
         if actual_shapes != expected_shapes:
@@ -776,6 +797,7 @@ def _run_vqe_optimization(*, parameter_seed=None, parameter_bank_dir=None):
             jax_to_np(d_theta_runs, dtype=NP_REAL_DTYPE)
         )
         energy_traces_by_layer[current_layer] = energy_data
+        purity_traces_by_layer[current_layer] = purity_data
         grad_norm_traces_by_layer[current_layer] = gradnorm_data
         theta_sample_traces_by_layer[current_layer] = theta_sample_data
         stop_steps_by_layer[current_layer] = stop_steps_data
@@ -871,6 +893,7 @@ def _run_vqe_optimization(*, parameter_seed=None, parameter_bank_dir=None):
             dtype=NP_REAL_DTYPE,
         ),
         **_layer_arrays_for_npz(energy_traces_by_layer, "energy_traces"),
+        **_layer_arrays_for_npz(purity_traces_by_layer, "purity_traces"),
         **_layer_arrays_for_npz(
             grad_norm_traces_by_layer,
             "grad_norm_traces",

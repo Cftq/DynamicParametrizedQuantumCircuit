@@ -8,7 +8,7 @@ Histograms use common bins in log10 space and normalize each sample to unit
 area before taking an equally weighted sample mean and sample SD. The QFIM
 mean line is the probability density itself, so its integral remains one.
 An empty trial makes this mean undefined unless exclusion is requested
-explicitly when needed.
+explicitly (used by the Hessian diagnostics).
 A separate histogram pools every retained eigenvalue across all samples at
 each layer, using the same bins and normalization by its own peak density.
 """
@@ -274,23 +274,35 @@ def save_qfim_spectrum_outputs(
         minimum_metric="min_positive",
         variance_label=r"$\operatorname{Var}[\log\lambda^{+}]$",
         minimum_label=r"$\lambda_{\min}^{+}(F)$",
-        histogram_label=r"$x=\log_{10}\lambda$", title=title,
+        histogram_label=r"$\log_{10}\lambda$", title=title,
+        pooled_histogram_label=r"$x=\log_{10}\lambda$",
         histogram_probability_density=True,
         histogram_show_std=False,
     )
     return {"figure_paths": figure_paths, "statistics_path": statistics_path}
 
 
+def spectrum_layer_colors(layers):
+    """Map the ordered spectrum depths to their histogram and scatter colors."""
+    from matplotlib import colormaps
+
+    cmap = colormaps["viridis"]
+    return {
+        layer: cmap(0.05 + 0.85 * index / max(1, len(layers) - 1))
+        for index, layer in enumerate(layers)
+    }
+
+
 def _plot_spectrum_outputs(
     result, output_dir, *, prefix, suffix, minimum_metric, variance_label,
     minimum_label, histogram_label, title=None,
+    pooled_histogram_label=None,
     empty_message="No eigenvalues above cutoff",
     histogram_probability_density=False,
     histogram_show_std=True,
 ):
-    """Draw the shared QFIM summaries without changing their data."""
+    """Draw the shared QFIM/Hessian summaries without changing their data."""
     from common.plot import new_fig_ax, save_fig
-    from matplotlib import colormaps
 
     figure_paths = {}
     layers = result["layers"]
@@ -322,6 +334,8 @@ def _plot_spectrum_outputs(
         figure_paths[metric] = output_dir / f"{prefix}_{metric}_{suffix}.pdf"
         save_fig(fig, ax, str(figure_paths[metric]), outside_legend=True, legend_space_frac=0.30)
 
+    layer_symbol = "L" if prefix == "qfim" else "l"
+    layer_colors = spectrum_layer_colors(result["histogram_layers"])
     histogram_outside_legend = prefix != "qfim"
     histogram_legend_anchor = (1.02, 1.0) if histogram_outside_legend else None
     fig, ax = new_fig_ax(outside_legend=histogram_outside_legend, legend_space_frac=0.25)
@@ -331,8 +345,9 @@ def _plot_spectrum_outputs(
     density_key = "histogram_density" if histogram_probability_density else "histogram_normalized"
     spread_key = "histogram_density_std" if histogram_probability_density else "histogram_normalized_std"
     for index, layer in enumerate(result["histogram_layers"]):
+        layer_label = rf"${layer_symbol}={layer}$"
         mean_density = result[density_key][index]
-        color = colormaps["viridis"](0.05 + 0.85 * index / max(1, len(result["histogram_layers"]) - 1))
+        color = layer_colors[layer]
         if np.any(np.isfinite(mean_density)):
             if histogram_show_std:
                 spread = result[spread_key][index]
@@ -343,15 +358,18 @@ def _plot_spectrum_outputs(
                     np.r_[upper, upper[-1]], step="post", color=color,
                     alpha=0.15, linewidth=0.0, zorder=1,
                 )
-            ax.stairs(mean_density, result["histogram_bin_edges"], label=rf"$l={layer}$", baseline=None, color=color, zorder=3)
+            ax.stairs(mean_density, result["histogram_bin_edges"], label=layer_label, baseline=None, color=color, zorder=3)
         else:
             status = "undefined" if histogram_probability_density else "empty"
-            ax.plot([], [], label=rf"$l={layer}$ ({status})", color=color)
+            ax.plot([], [], label=f"{layer_label} ({status})", color=color)
     if not np.any(np.isfinite(result[density_key])):
         message = "Undefined: a trial has no eigenvalues above cutoff" if histogram_probability_density else empty_message
         ax.text(0.5, 0.5, message, ha="center", va="center", transform=ax.transAxes)
     ax.set_xlabel(histogram_label)
-    ax.set_ylabel(r"$\overline{P}_l(x)$" if histogram_probability_density else r"$\overline{P}_l(x) / \overline{P}_{\max}(l)$")
+    ax.set_ylabel(
+        "Mean probability density" if histogram_probability_density
+        else r"$\overline{P}_l(x) / \overline{P}_{\max}(l)$"
+    )
     band_upper = result[density_key]
     if histogram_show_std:
         band_upper = band_upper + result[spread_key]
@@ -374,15 +392,16 @@ def _plot_spectrum_outputs(
     if len(result["histogram_layers"]) > 8:
         fig.set_size_inches(fig.get_figwidth(), max(fig.get_figheight(), 0.27 * len(result["histogram_layers"]) + 0.9))
     for index, layer in enumerate(result["histogram_layers"]):
+        layer_label = rf"${layer_symbol}={layer}$"
         normalized = result["histogram_pooled_normalized"][index]
-        color = colormaps["viridis"](0.05 + 0.85 * index / max(1, len(result["histogram_layers"]) - 1))
+        color = layer_colors[layer]
         if np.any(np.isfinite(normalized)):
-            ax.stairs(normalized, result["histogram_bin_edges"], label=rf"$l={layer}$", baseline=None, color=color)
+            ax.stairs(normalized, result["histogram_bin_edges"], label=layer_label, baseline=None, color=color)
         else:
-            ax.plot([], [], label=rf"$l={layer}$ (empty)", color=color)
+            ax.plot([], [], label=f"{layer_label} (empty)", color=color)
     if not np.any(np.isfinite(result["histogram_pooled_normalized"])):
         ax.text(0.5, 0.5, empty_message, ha="center", va="center", transform=ax.transAxes)
-    ax.set_xlabel(histogram_label)
+    ax.set_xlabel(histogram_label if pooled_histogram_label is None else pooled_histogram_label)
     ax.set_ylabel(r"$P_l(x) / P_{\max}(l)$")
     ax.set_ylim(0.0, 1.05)
     ax.set_xlim(result["histogram_bin_edges"][[0, -1]])

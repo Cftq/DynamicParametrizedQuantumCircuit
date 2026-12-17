@@ -42,7 +42,7 @@ def _integer(value, name, *, minimum=1, maximum=_MAX_INDEX):
 
 def resolve_parameter_seed(value=None) -> int:
     if value is None:
-        from common import config_overparam as cfg
+        from .. import config_overparam as cfg
         value = cfg.PARAMETER_SEED
     return _integer(value, "parameter_seed", minimum=0, maximum=2**63 - 1)
 

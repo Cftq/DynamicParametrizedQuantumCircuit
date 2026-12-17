@@ -1,4 +1,4 @@
-"""Plot QFIM ranks versus depth from saved optimization checkpoints.
+"""Plot QFIM/Hessian ranks versus depth from saved optimization checkpoints.
 
 Saved Reset DPQC spectra are read directly. Missing diagnostics must be
 computed with optimization_path_compute.py; random-point data are never used
@@ -43,8 +43,6 @@ def _sha(path):
 
 
 def load_path_ranks(root, family, h, metric, *, threshold=1e-12, layers=None, run_indices=None):
-    if metric != 'qfim':
-        raise ValueError('Only QFIM optimization-path ranks are supported.')
     base = Path(root) / 'figs' / family / 'u3_cartan' / f'h_{h:g}'
     filename = ('vqe_optimization_results.npz' if family == 'unitary_pqc'
                 else 'vqe_optimization_histories.npz')
@@ -132,7 +130,7 @@ def load_path_ranks(root, family, h, metric, *, threshold=1e-12, layers=None, ru
         'run_indices': selected_runs,
         'coverage': 'all saved trials' if len(selected_runs) == n_runs else 'explicit trial subset',
         'full_history_trial_count': n_runs,
-        'state': 'reduced keep0123',
+        'state': 'reduced keep0123' if metric == 'qfim' else 'energy Hessian in all 60L angles',
         'has_early_stops': any(
             np.any(stopping['stopped_early_by_layer'][int(layer)][selected_runs])
             for layer in selected_layers
@@ -157,15 +155,15 @@ def load_path_ranks(root, family, h, metric, *, threshold=1e-12, layers=None, ru
 
 def render_optimization_path_ranks(
     *, family, h_param, repo_root=None, allow_missing=False,
-    allow_stale=False, metrics=('qfim',),
+    allow_stale=False,
 ):
-    """Render selected saved trajectory ranks (QFIM only by default).
+    """Render both saved trajectory ranks for a circuit visualizer.
 
     The visualizers use their working directory as the result-tree root.
     Both metrics use the established absolute cutoff 1e-12; QFIM is the
     reduced keep0123 SLD metric. No training or matrix calculation runs here.
-    Validate selected inputs before writing figures so that an explicit rank-only
-    request cannot leave partial output when a selected metric is missing or invalid.
+    Validate both inputs before writing figures so that an explicit rank-only
+    request cannot leave partial output when one metric is missing or invalid.
 
     Normal visualization may opt into skipping missing or stale archives with
     a warning. Stale spectra are never plotted. Incomplete or otherwise
@@ -176,15 +174,10 @@ def render_optimization_path_ranks(
     selected_h = float(h_param)
     if not np.isfinite(selected_h):
         raise ValueError('h_param must be finite.')
-    metrics = tuple(metrics)
-    if not metrics or len(set(metrics)) != len(metrics) or any(
-        metric != 'qfim' for metric in metrics
-    ):
-        raise ValueError('metrics must select qfim.')
     root = Path.cwd() if repo_root is None else Path(repo_root)
     threshold = 1e-12
     prepared, skipped = {}, {}
-    for metric in metrics:
+    for metric in ('qfim', 'hessian'):
         try:
             prepared[metric] = load_path_ranks(
                 root, family, selected_h, metric, threshold=threshold,
@@ -225,7 +218,7 @@ def render_optimization_path_ranks(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--family', choices=['dpqc_reset'], default='dpqc_reset')
-    parser.add_argument('--metric', choices=['qfim'], default='qfim')
+    parser.add_argument('--metric', choices=['both', 'qfim', 'hessian'], default='both')
     parser.add_argument('--h-param', nargs='+', type=float, default=[0.1, 0.5, 0.9])
     parser.add_argument('--threshold', type=float, default=1e-12)
     parser.add_argument('--layers', type=_indices)
@@ -237,7 +230,7 @@ def main(argv=None):
     if not all(np.isfinite(h) for h in args.h_param):
         parser.error('--h-param must contain finite values.')
     families = [args.family]
-    metrics = [args.metric]
+    metrics = ['qfim', 'hessian'] if args.metric == 'both' else [args.metric]
     for family in families:
         for h in args.h_param:
             for metric in metrics:

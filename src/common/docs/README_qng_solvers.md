@@ -23,11 +23,12 @@ QNG_STORE_QFIM_HISTORY = None
 | solver | 計量更新 | 分解・求解 |
 | --- | --- | --- |
 | `exact` | 毎回 | 従来の密な SLD-QFIM と密行列求解 |
+| `diagonal` (`QNG` / `qng`) | 毎回 | SLD-QFIM の対角だけを直接計算し、要素ごとに除算 |
 | `woodbury` | 毎回 | Gram 行列、Cholesky、primal/dual の小さい方 |
 | `cached_woodbury` | `t = 0, K, 2K, ...` | Gram 行列と Cholesky 分解を再利用 |
 | `cached_lowrank` | `t = 0, K, 2K, ...` | 計量更新時に SVD、上位 rank を残して同じ求解 |
 
-`exact` と `woodbury` の更新間隔は常に1です。
+`exact`、`woodbury`、`diagonal` の更新間隔は常に1です。
 `--metric-rank` は `cached_lowrank` 専用で、正の整数を指定します。
 `None` は打ち切りなしです（CLI では `--metric-rank none`）。指定 rank が行列サイズを超える場合は上限に丸めます。
 低レベル API `run_qng()` の既定値は互換性のため `solver="exact"` のままです。
@@ -48,14 +49,59 @@ python src/dpqc/DPQC_overparam_reset_compute.py --device cpu --layers 1 2 5 --nu
 python src/unitary_pqc/unitary_pqc_overparam_compute.py --device cpu --layers 1 2 5 --num-runs 3 --steps 100 --parameter-seed 0
 
 python src/dpqc/DPQC_overparam_reset_compute.py --device cpu --layers 5 --trial-id 1 --steps 100 --solver exact
+python src/dpqc/DPQC_overparam_reset_compute.py --device cpu --layers 5 --trial-id 1 --steps 100 --solver QNG
+python src/unitary_pqc/unitary_pqc_overparam_compute.py --device cpu --layers 5 --trial-id 1 --steps 100 --solver diagonal
 python src/unitary_pqc/unitary_pqc_overparam_compute.py --device cpu --layers 5 --trial-id 1 --steps 100 --solver woodbury
 python src/dpqc/DPQC_overparam_reset_compute.py --device cpu --layers 5 --trial-id 1 --steps 100 --solver cached_lowrank --metric-rank 64
 ```
 
 各 `*_qng.py` でも同じ QNG オプションが使えます。
 GPU と Windows/WSL の振り分けは既存の `--device` 処理を使います。
-JAX の状態・微分計算は選択したデバイス上、スペクトル計算・SVD・Cholesky・求解は
-ホスト CPU の float64/complex128 です。GPU 動作の検証は別途必要です。
+JAX の状態・微分計算は選択したデバイス上、密度行列の固有分解・SVD・Cholesky・求解は
+ホスト CPU の float64/complex128 です。diagonal の基底変換・縮約は JAX のデバイス上で行います。
+GPU 動作の検証は別途必要です。
+
+## 対角 QNG
+
+`--solver diagonal`（別名 `--solver QNG` / `--solver qng`）では、従来と同じ
+`rho = U diag(p) U†` の固有分解・固有値和の閾値を使い、
+`D_i = U† (partial_i rho) U` から次の対角成分を直接縮約します。
+
+```text
+F_ii = sum_{a,b: p[a]+p[b] > tau_rho} 2*abs(D_i[a,b])**2/(p[a]+p[b])
+direction_i = gradient_i / (F_ii + regularization)
+theta_next_i = theta_i - learning_rate * direction_i
+```
+
+完全 QFIM を作ってから対角を抜き出す処理はありません。JVP は `--jvp-chunk` 個ずつ
+対角と勾配に縮約し、全パラメータの密度微分・Gram 因子・パラメータ間の非対角成分を
+保持しません。計量ベクトルは float64 の `8*P` bytes（完全 QFIM は `8*P**2` bytes）です。
+回路、角度の順序・初期値、エネルギー、学習率、正則化、既定 solver は変えません。
+勾配の前処理は対角近似になるため、完全 QFIM の QNG とは更新方向・学習曲線が異なります。
+
+NPZ の既存キー・配列形式を維持し、solver は別名も含め `diagonal` として記録します。
+保存先は既存の規則に従い `diagonal_refresh_1_rank_full/` です。
+既定の compact モードでは計量履歴を蓄積しません。`--history-mode full` を明示すると、
+互換性のため `qfim_history` に `diag(F_ii)` を従来と同じ `(steps,P,P)` 形状で保存します。
+これは対角値からゼロ埋めするだけで、非対角 QFIM は計算しませんが、履歴のメモリは二乗で増えます。
+行列履歴を避ける場合は compact または `--history-mode full --no-store-qfim-history` を使います。
+
+以下は開発時に確認した数値一致と性能の記録です。
+同一角度での完全 QFIM の対角との差を確認し、JIT のコンパイル・初回実行を除いた
+同期済み実行時間を計測しました。
+メモリ比較の配列サイズはプロセス全体のピーク RSS や JAX の作業領域を表すものではありません。
+
+Windows CPU / JAX 0.5.3 / float64・complex128、seed=0、trial=1、h=0.1 の計測例では、
+両回路の L=1,2,5,10,16（10条件）で最大対角誤差は `1.67e-15` でした。
+16層・960パラメータの評価＋更新の中央値（7回）は次のとおりです。
+
+| 回路 | 完全 QFIM | 対角 QFIM | 速度比 |
+| --- | ---: | ---: | ---: |
+| Reset-DPQC | 222.898 ms | 174.551 ms | 1.28倍 |
+| Unitary-PQC | 197.104 ms | 148.355 ms | 1.33倍 |
+
+計量出力配列は両回路とも `7,372,800 → 7,680 bytes`（1/960）です。
+浅い1層の評価＋更新は約1.00〜1.02倍で、速度向上は回路の深さや実行環境に依存します。
 
 ## Gram 行列と求解
 
@@ -129,7 +175,7 @@ VQE/Adam 側の早期停止設定には変更しません。
 個別試行へのパスを保存し、全試行の曲線を重複保持しません。詳しくは
 [軽量保存の説明](README_result_storage.md) を参照してください。
 
-`--history-mode full` と `QNG_STORE_QFIM_HISTORY=None` では exact は従来の `qfim_history`、高速 solver は
+`--history-mode full` と `QNG_STORE_QFIM_HISTORY=None` では exact/diagonal は `qfim_history`、Gram solver は
 更新時の `gram_history` と `metric_update_steps`、各ステップの `metric_source_steps`
 を保存します。高速 solver の `gram_history` は、低ランク時には打ち切り後の実効計量です。
 `qfim_history` を要求する既存の解析には `--history-mode full --store-qfim-history` を指定できますが、

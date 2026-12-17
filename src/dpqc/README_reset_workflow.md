@@ -121,7 +121,7 @@ python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --loss-heatmap-o
 入力は保存済みVQE履歴とresetモデル情報です。QFIM・Hessianの保存結果や量子計算ランタイムは不要で、
 学習・解析を再実行しません。他の専用描画モードとは同時指定できません。
 通常の可視化コマンドでも同じヒートマップを追加出力します。
-保存先は `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/` です。
+保存先は `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/heatmap/` です。
 
 - `mean_energy_history_heatmap.png`：エネルギー損失の試行平均。
 - `mean_energy_error_history_heatmap.png`：絶対エネルギー誤差の試行平均。
@@ -179,6 +179,9 @@ QFIM解析の層数・サンプル数は `config_overparam.py` の設定を使�
 | エネルギーの図 | `figures/energy/` |
 | QFIMの図 | `figures/qfim/` |
 
+エネルギーの図は種類別のサブフォルダに保存します。
+一覧は [共通処理の説明](../common/README.md#エネルギー図の保存先) を参照してください。
+
 通常の `visualize.py --h-param 0.1` は保存済みVQE・QFIM結果を描画します。
 QFIM専用モードはVQE結果を必要とせず、ノートブックではこのモードを使用します。
 通常の可視化でHessianの読込・描画は行いません。
@@ -215,7 +218,7 @@ QFIMスペクトルの `qfim_log10_histogram_random_points_<keep>.pdf` は、全
 !python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --convergence-only --convergence-tolerance 1e-3 --convergence-tolerance 1e-5
 ```
 
-出力先は `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/` で、今回の累積割合の図は `convergence_attainment_cdf_delta_*.pdf` です。同時に到達 step の中央値と未到達割合の図も保存します。各試行の初回到達 step と累積割合は `numerical_results/energy/vqe_convergence_time_statistics.npz` に保存されます。
+出力先は `figs/dpqc_reset/u3_cartan/h_<h>/figures/energy/convergence/` で、今回の累積割合の図は `convergence_attainment_cdf_delta_*.pdf` です。同時に到達 step の中央値と未到達割合の図も保存します。各試行の初回到達 step と累積割合は `numerical_results/energy/vqe_convergence_time_statistics.npz` に保存されます。
 
 初期状態は step 0 です。一度到達した後に誤差が増えても到達済みとして数え、未到達や未到達のまま早期停止した試行も分母に含めます。停止後の補完値は初回到達の判定から除外します。この閾値は図の集計用で、最適化の早期停止条件は変更しません。描画だけなので、VQE の再実行や QFIM・Hessian の保存結果は不要です。
 
@@ -239,9 +242,9 @@ python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --gap-normalized
 
 出力先は `figs/dpqc_reset/u3_cartan/h_<h>/` の下です。
 
-- `figures/energy/final_gap_normalized_energy_error.pdf`
-- `figures/energy/success_probability_multiple_tolerances_gap_normalized.pdf`
-- `figures/energy/gap_normalized_success_probability.pdf`
+- `figures/energy/gap_normalized/final_gap_normalized_energy_error.pdf`
+- `figures/energy/gap_normalized/success_probability_multiple_tolerances_gap_normalized.pdf`
+- `figures/energy/gap_normalized/gap_normalized_success_probability.pdf`
 - `numerical_results/energy/gap_normalized_energy_statistics.npz`
 
 成功率の2つのPDFは同じ内容で、従来のファイル名も維持しています。平均・SEM・最小最大・中央値は数値ファイルに保存します。
@@ -252,7 +255,7 @@ python src/dpqc/DPQC_overparam_reset_visualize.py --h-param 0.1 --gap-normalized
 ## 最適化中の最小保存エネルギー
 
 通常の可視化では、既存の最終値の図に加えて
-`figures/energy/best_energy_error_beeswarm_logscale.pdf` を出力します。
+`figures/energy/best_energy/best_energy_error_beeswarm_logscale.pdf` を出力します。
 各試行の全保存エネルギー（初期値を含む）の最小値を取り、`abs(min_t E(t) - E0)` を表示します。
 100試行をまとめた最小値ではなく、試行ごとに1点です。
 対数表示だけに下限 `1e-12` を適用します。既存の成功率は最終値の定義を保ちます。

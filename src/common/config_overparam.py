@@ -4,46 +4,6 @@
 
 
 # ------------------------------------------------------------
-# Compute entry-point defaults and multi-depth/multi-trial QNG settings
-# ------------------------------------------------------------
-# Both compute launchers select cached approximate QNG without --stage or
-# --solver flags (QNG_SOLVER / QNG_METRIC_REFRESH below). An explicit
-# --stage overrides these settings (analysis, all, vqe, qfim, qng).
-UNITARY_PQC_DEFAULT_STAGE = "qng"
-DPQC_RESET_DEFAULT_STAGE = "qng"
-# None follows MAX_LAYER / DENSE_UNTIL_LAYER / SPARSE_STEP below. Set a
-# positive integer or a sequence, e.g. (1, 2, 4), to select specific depths.
-# QNG runs every selected trial at every selected depth. CLI flags override
-# these settings. Each trial keeps its own state and metric cache; saved
-# history detail is controlled by QNG_HISTORY_MODE below.
-QNG_LAYERS = None
-QNG_STEPS = 3000
-# None follows NUM_RUNS below (IDs 1..NUM_RUNS). QNG_TRIAL_IDS, when set,
-# takes precedence over QNG_TRIAL_ID and then QNG_NUM_RUNS. QNG_TRIAL_ID
-# retains the original single-trial option; normally leave it as None.
-QNG_NUM_RUNS = None
-QNG_TRIAL_IDS = None
-QNG_TRIAL_ID = None
-QNG_LEARNING_RATE = 0.01
-QNG_REGULARIZATION = 0.001
-# The exact solver retains the legacy dense SLD-QFIM implementation.
-# Cached solvers update their metric at t = 0, K, 2K, ...; gradients remain current.
-QNG_SOLVER = "cached_woodbury"
-QNG_METRIC_REFRESH = 20
-QNG_METRIC_RANK = None  # Positive rank for cached_lowrank; None keeps every mode.
-# Compact saves scalar learning curves and sparse parameter checkpoints only.
-# Full opts into all parameter/gradient/direction and metric histories.
-QNG_HISTORY_MODE = "compact"
-QNG_HISTORY_SAMPLE_EVERY = 1000
-# Only applies to history_mode="full": None saves dense histories for exact
-# and Gram snapshots for fast solvers. True saves dense F for every update.
-QNG_STORE_QFIM_HISTORY = None
-QNG_TAU_RHO = 1e-12
-QNG_NEGATIVE_EIGENVALUE_TOLERANCE = 1e-12
-QNG_JVP_CHUNK = 8
-
-
-# ------------------------------------------------------------
 # VQE optimization settings
 # ------------------------------------------------------------
 H_PARAM = 0.10
@@ -53,7 +13,7 @@ STEPS = 10000
 # The same maximum update budget and early-stopping settings apply to every h
 # in both VQE pipelines, including h = 0.1 and 0.5. Trials stop after sustained
 # small relative endpoint changes and mean gradient norms.
-VQE_EARLY_STOPPING_ENABLED = True
+VQE_EARLY_STOPPING_ENABLED = False
 VQE_EARLY_STOPPING_MIN_STEPS = 2000
 VQE_EARLY_STOPPING_WINDOW = 200
 VQE_EARLY_STOPPING_PATIENCE = 3
@@ -71,7 +31,7 @@ DPQC_VQE_OPTIMIZER = "adam"
 LEARNING_RATE = 1e-3
 TOLERANCE = 1e-2
 # At each depth and trial ID, both Cartan circuits start VQE and evaluate
-# random-point QFIM at exactly the same parameter vector.
+# random-point QFIM/HS/Hessian at exactly the same parameter vector.
 # Existing layer blocks are also reused when extending the circuit depth.
 # One stream per (PARAMETER_SEED, trial ID, layer), persisted in
 # figs/shared_parameters/u3_cartan/seed_<seed>/. CLI: --parameter-seed.
@@ -126,7 +86,7 @@ UNITARY_PQC_MAX_LAYER = MAX_LAYER
 UNITARY_PQC_DENSE_UNTIL_LAYER = DENSE_UNTIL_LAYER
 UNITARY_PQC_SPARSE_STEP = SPARSE_STEP
 
-# DPQC/reset random-point QFIM analyses
+# DPQC/reset random-point QFIM/Hessian analyses
 DPQC_QFIM_MAX_LAYER = MAX_LAYER
 DPQC_QFIM_DENSE_UNTIL_LAYER = DENSE_UNTIL_LAYER
 DPQC_QFIM_SPARSE_STEP = SPARSE_STEP
@@ -144,7 +104,7 @@ QFIM_SPARSE_STEP = SPARSE_STEP
 # ------------------------------------------------------------
 # QFIM numerical settings
 # ------------------------------------------------------------
-# Match VQE trial IDs and random QFIM samples by default.
+# Match VQE trial IDs and random QFIM/Hessian samples by default.
 NUM_QFIM_SAMPLES = NUM_RUNS
 QFIM_EFFECTIVE_RANK_THRESHOLD = 1e-12
 EIG_SUM_EPS = 1e-12
@@ -153,7 +113,7 @@ QFIM_SAMPLE_SEED_BASE = 0
 UNITARY_PQC_QFIM_SAMPLE_SEED_BASE = 123456
 PURE_QFIM_LAYER_THRESHOLD = 10
 RED_JVP_CHUNK = 16
-# Independent parameter points used by QFIM analyses
+# Independent parameter points used by QFIM, HS, and Hessian analyses
 # are evaluated with a fixed-shape ``jit(vmap(...))`` runner.  Keep this
 # smaller than VQE_BATCH_SIZE because derivative matrices grow quadratically
 # with the number of circuit parameters.
